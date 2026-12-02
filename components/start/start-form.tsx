@@ -49,6 +49,26 @@ const REQUIRED_MARK = (
   </span>
 )
 
+function sessionId() {
+  try {
+    let id = sessionStorage.getItem('st_sid')
+    if (!id) { id = Math.random().toString(36).slice(2) + Date.now().toString(36); sessionStorage.setItem('st_sid', id) }
+    return id
+  } catch { return 'anon-' + Date.now().toString(36) }
+}
+
+function logEvent(event: string, props: Record<string, string | number | boolean> = {}) {
+  track(event, props)
+  try {
+    fetch('/api/start-event', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event, props, sessionId: sessionId(), referrer: document.referrer }),
+      keepalive: true,
+    }).catch(() => {})
+  } catch {}
+}
+
 export type StartPrefill = Partial<Pick<FormState, 'beds' | 'budget' | 'neighborhood' | 'notes'>>
 
 export function StartForm({
@@ -79,6 +99,8 @@ export function StartForm({
     if (firstName) thanksRef.current?.focus()
   }, [firstName])
 
+  useEffect(() => { logEvent('start_viewed', { source }) }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => () => {
     if (toastTimer.current) clearTimeout(toastTimer.current)
   }, [])
@@ -86,7 +108,7 @@ export function StartForm({
   const markStarted = (field: string) => {
     if (startedRef.current) return
     startedRef.current = true
-    track('start_form_started', { source, field })
+    logEvent('start_form_started', { source, field })
   }
 
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) => {
@@ -96,7 +118,7 @@ export function StartForm({
   }
 
   const onTextClick = (location: 'form_alt' | 'post_submit' | 'error_banner') => {
-    track('start_text_clicked', { source, location })
+    logEvent('start_text_clicked', { source, location })
     sendGAEvent('event', 'lead_clicked', { type: `sms_${location}`, source })
     if (location === 'form_alt') {
       setToast(true)
@@ -127,7 +149,7 @@ export function StartForm({
     if (!parsed.success) {
       const found = parsed.error.flatten().fieldErrors as FieldErrors
       setErrors(found)
-      track('start_form_invalid', { source, fields: Object.keys(found).join(',') })
+      logEvent('start_form_invalid', { source, fields: Object.keys(found).join(',') })
       focusFirstError(found)
       return
     }
@@ -143,19 +165,19 @@ export function StartForm({
       const result = (await response.json().catch(() => null)) as { success?: boolean; error?: string; fieldErrors?: FieldErrors } | null
 
       if (response.ok && result?.success) {
-        track('start_lead_submitted', { source, beds: state.beds })
+        logEvent('start_lead_submitted', { source, beds: state.beds })
         sendGAEvent('event', 'form_submit', { form_id: 'start_lead', source })
         setFirstName(state.name.trim().split(/\s+/)[0])
         return
       }
-      track('start_submit_failed', { source, status: response.status })
+      logEvent('start_submit_failed', { source, status: response.status })
       if (result?.fieldErrors) {
         setErrors(result.fieldErrors)
         focusFirstError(result.fieldErrors)
       }
       setFormError(result?.error || 'Something went wrong. Please try again or text Don directly.')
     } catch {
-      track('start_submit_failed', { source, status: 0 })
+      logEvent('start_submit_failed', { source, status: 0 })
       setFormError("We couldn't reach the server. Check your connection and try again, or text Don directly.")
     } finally {
       setSubmitting(false)
@@ -273,7 +295,7 @@ export function StartForm({
 
       <aside className="st-trust">
         {!agent && <Image className="st-avatar" src="/don-karahan.jpg" alt="Don Karahan" width={64} height={64} />}
-        <p>{`Hi, I'm ${agentFirst}. I'm a licensed Miami apartment locator, and I text you myself.`}</p>
+        <p>{`Hey, I'm ${agentFirst}! Licensed realtor, Miami rentals only. Ask me anything, I text you myself.`}</p>
       </aside>
       {!agent && <p className="st-license">Don Karahan · Florida licensed real estate agent SL3581300 · Casa Locators / 305 International Realty</p>}
 
