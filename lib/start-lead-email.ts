@@ -6,7 +6,7 @@ export interface StartLeadNotification {
   name: string
   phoneDisplay: string
   phoneDigits: string
-  moveDate: string
+  moveDate?: string
   beds: string
   budget: number
   creditScore?: number
@@ -40,7 +40,7 @@ export async function sendStartLeadEmail(lead: StartLeadNotification): Promise<{
   const rows: Array<[string, string]> = [
     ['Name', escapeHtml(lead.name)],
     ['Phone', `<a href="${telHref}" style="color:#0a8f86;">${escapeHtml(lead.phoneDisplay)}</a>`],
-    ['Move-in date', escapeHtml(lead.moveDate)],
+    ['Move-in date', lead.moveDate ? escapeHtml(lead.moveDate) : '<span style="color:#8a8a98;">Not provided</span>'],
     ['Apartment size', escapeHtml(sizeLabel(lead.beds))],
     ['Budget', `${escapeHtml(formatBudget(lead.budget))}/mo`],
     ['Neighborhood', escapeHtml(lead.neighborhood)],
