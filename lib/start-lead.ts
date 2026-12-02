@@ -9,6 +9,12 @@ export type StartSource = (typeof START_SOURCES)[number]
 
 export const DON_SMS_HREF = 'sms:+14077657306'
 
+export const START_SMS_BODY = "Hi {name}! I'm looking for a place in Miami soon!\n\nHere's my story and what I'm looking for:\n\nBudget: \nBedrooms: \nMove-in date: \nAnything else: "
+
+export function smsPrefillHref(phone: string, firstName: string) {
+  return `sms:${phone}?&body=${encodeURIComponent(START_SMS_BODY.replace('{name}', firstName))}`
+}
+
 export function resolveStartSource(value: unknown): StartSource {
   const normalized = typeof value === 'string' ? value.trim().toLowerCase() : ''
   return (START_SOURCES as readonly string[]).includes(normalized) ? (normalized as StartSource) : 'instagram'
@@ -43,11 +49,15 @@ export const startLeadSchema = z
   .object({
     name: z.string().trim().min(2, 'Enter your name').max(80, 'Name is too long'),
     phone: z.string().trim().refine(value => normalizeUsPhone(value) !== null, 'Enter a valid 10-digit US phone number'),
-    moveDate: z
-      .string()
-      .regex(/^\d{4}-\d{2}-\d{2}$/, 'Pick a move-in date')
-      .refine(value => value >= todayIso(), 'Move-in date must be today or later')
-      .refine(value => value <= oneYearOutIso(), 'Move-in date must be within the next year'),
+    moveDate: z.preprocess(
+      value => (value === '' || value === null || value === undefined ? undefined : value),
+      z
+        .string()
+        .regex(/^\d{4}-\d{2}-\d{2}$/, 'Pick a move-in date')
+        .refine(value => value >= todayIso(), 'Move-in date must be today or later')
+        .refine(value => value <= oneYearOutIso(), 'Move-in date must be within the next year')
+        .optional(),
+    ),
     beds: z.enum(START_BEDS, { errorMap: () => ({ message: 'Choose an apartment size' }) }),
     budget: z.preprocess(
       value => {

@@ -97,7 +97,7 @@ export async function POST(request: NextRequest) {
       {
         name: input.name,
         phone: phoneDisplay,
-        move_in_timing: input.moveDate,
+        move_in_timing: input.moveDate ?? null,
         beds: input.beds,
         budget: formatBudget(input.budget),
         area: input.neighborhood,
