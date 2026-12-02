@@ -273,7 +273,7 @@ export function StartForm({
 
       <aside className="st-trust">
         {!agent && <Image className="st-avatar" src="/don-karahan.jpg" alt="Don Karahan" width={64} height={64} />}
-        <p>{`Hi, I'm ${agentFirst}. I'm a licensed Miami apartment locator, and I text you myself.`}</p>
+        <p>{`Hey, I'm ${agentFirst}! Licensed agent, Miami rentals only. Ask me anything, I text you myself.`}</p>
       </aside>
       {!agent && <p className="st-license">Don Karahan · Florida licensed real estate agent SL3581300 · Casa Locators / 305 International Realty</p>}
 
