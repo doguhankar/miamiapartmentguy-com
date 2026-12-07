@@ -789,6 +789,10 @@ function InvoiceDetail(props: {
   const [notes, setNotes] = useState(inv.notes ?? '')
   const [unit, setUnit] = useState(inv.unit_number === 'n/a' ? '' : inv.unit_number)
   const [confirmSend, setConfirmSend] = useState(false)
+  // Collapsed by default — most invoices only need the one next-step action.
+  // "Update every field" still works, it's just a tap away instead of always on screen.
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const [moreOpen, setMoreOpen] = useState(false)
 
   // Every fact on the invoice is editable — small text boxes, save on blur.
   const [tenant, setTenant] = useState(inv.tenant_name)
@@ -803,9 +807,110 @@ function InvoiceDetail(props: {
   const pdf = attachments.find(a => a.kind === 'invoice_pdf')
   const others = attachments.filter(a => a.kind !== 'invoice_pdf')
   const apSuggested = !inv.ap_email && apContact?.ap_email
+  const missing = checks.filter(c => !c.ok && !c.na).map(c => c.label.replace(/\s*\(.*\)/, ''))
 
   return (
     <div className="detail">
+      {/* One line, one job: what's next on this invoice. */}
+      <div className="next">
+        {inv.status === 'draft' && (
+          <>
+            <div className="next-row">
+              <span className={`chip ${ready ? 'chip-ready' : 'chip-todo'}`}>{ready ? 'Ready to send' : `Missing: ${missing.join(', ')}`}</span>
+            </div>
+            <div className="next-actions">
+              <button className="btn btn-dark btn-send" disabled={!ready} onClick={() => props.onPatch(inv.id, { status: 'with_broker', broker_sent_at: new Date().toISOString() }, `Handed to ${BROKER_NAME}`)}>
+                Hand to {BROKER_NAME}
+              </button>
+              <button className="linkish" disabled={busy === `send-${inv.id}` || !inv.ap_email} onClick={() => setConfirmSend(true)}>
+                {busy === `send-${inv.id}` ? 'Sending…' : 'Send it yourself'}
+              </button>
+              <button className="linkish" onClick={() => props.onPatch(inv.id, { status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 }, 'Marked sent')}>Mark sent</button>
+            </div>
+          </>
+        )}
+
+        {inv.status === 'with_broker' && (
+          <>
+            <div className="next-row">
+              <span className="chip" style={{ background: C.pinkSoft, color: C.pink }}>With {BROKER_NAME} since {shortDate(toEasternDate(inv.broker_sent_at))}</span>
+            </div>
+            <div className="next-actions">
+              <button className="btn btn-dark btn-send" onClick={() => props.onPatch(inv.id, { status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 }, `Marked sent by ${BROKER_NAME}`)}>
+                {BROKER_NAME} sent it
+              </button>
+              <button className="linkish" onClick={() => props.onPatch(inv.id, { status: 'draft', broker_sent_at: null }, 'Moved back to draft')}>Move back to draft</button>
+            </div>
+          </>
+        )}
+
+        {confirmSend && (
+          <div className="confirm-overlay" onClick={() => setConfirmSend(false)}>
+            <div className="confirm-modal" onClick={e => e.stopPropagation()}>
+              <p>Are you sure you want to send this invoice?</p>
+              <div className="confirm-actions">
+                <button className="btn btn-dark" onClick={() => {
+                  setConfirmSend(false)
+                  props.onSend(inv)
+                }}>Yes, send it</button>
+                <button className="btn btn-ghost" onClick={() => setConfirmSend(false)}>Cancel</button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {(inv.status === 'sent' || inv.status === 'acknowledged' || inv.status === 'escalated') && (
+          <>
+            <div className="next-actions">
+              <input id={`eta-${inv.id}`} type="date" value={eta} onChange={e => setEta(e.target.value)} className="fact-input" style={{ width: 150 }} />
+              <button className="btn btn-ghost" onClick={() => props.onPatch(inv.id, { status: 'acknowledged', acknowledged_at: inv.acknowledged_at ?? new Date().toISOString(), payment_eta: eta || null, sequence_paused: true }, 'Logged their response. Follow-ups paused.')}>They responded</button>
+            </div>
+            <div className="next-actions" style={{ marginTop: 8 }}>
+              <input id={`paid-amt-${inv.id}`} inputMode="decimal" value={paidAmount} onChange={e => setPaidAmount(e.target.value)} className="fact-input" style={{ width: 90 }} placeholder="Amount" />
+              <input id={`paid-date-${inv.id}`} type="date" value={paidDate} onChange={e => setPaidDate(e.target.value)} className="fact-input" style={{ width: 150 }} />
+              <button className="btn btn-green" onClick={() => {
+                const amt = Number(paidAmount.replace(/[$,]/g, ''))
+                if (!Number.isFinite(amt) || amt <= 0) return
+                props.onPatch(inv.id, { status: 'paid', paid_amount: amt, paid_at: new Date(`${paidDate}T12:00:00-05:00`).toISOString(), sequence_paused: true }, 'Marked paid. Follow-ups stopped.')
+              }}>Mark paid</button>
+            </div>
+          </>
+        )}
+        {inv.status === 'paid' && (
+          <p className="next-row">Paid {usd(inv.paid_amount ?? inv.amount)} on {shortDate(toEasternDate(inv.paid_at))}.{inv.paid_amount != null && inv.paid_amount < inv.amount ? <span className="bad-text"> Short {usd(inv.amount - inv.paid_amount)}.</span> : null}</p>
+        )}
+      </div>
+
+      <div className="detail-toggles">
+        <button className="linkish" onClick={() => setDetailsOpen(o => !o)}>{detailsOpen ? 'Hide' : 'Edit'} invoice &amp; documents</button>
+        <span className="muted"> · </span>
+        <button className="linkish" onClick={() => setMoreOpen(o => !o)}>{moreOpen ? 'Hide' : 'Show'} notes &amp; history</button>
+      </div>
+
+      {moreOpen && (
+        <div className="panel" style={{ marginBottom: 12 }}>
+          <div className="form">
+            <label>
+              Notes
+              <textarea id={`notes-${inv.id}`} rows={2} value={notes} onChange={e => setNotes(e.target.value)} onBlur={() => notes !== (inv.notes ?? '') && props.onPatch(inv.id, { notes }, 'Note saved')} placeholder="Who you spoke with, what they said" />
+            </label>
+          </div>
+          {(inv.status === 'sent' || inv.status === 'acknowledged' || inv.status === 'escalated') && (
+            <button className="btn btn-ghost" style={{ marginTop: 12 }} onClick={() => props.onPatch(inv.id, { sequence_paused: !inv.sequence_paused }, inv.sequence_paused ? 'Follow-ups resumed' : 'Follow-ups paused')}>
+              {inv.sequence_paused ? 'Resume follow-ups' : 'Pause follow-ups'}
+            </button>
+          )}
+          <h3 style={{ marginTop: 16 }}>Email history</h3>
+          {emails.length === 0
+            ? <p className="hint">No emails logged yet.</p>
+            : <ul className="log">{emails.map(e => <li key={e.id}><span className="mono">#{e.step}</span> {shortDate(toEasternDate(e.sent_at))} · {e.subject}{e.status !== 'sent' ? ` (${e.status})` : ''}</li>)}</ul>}
+          {inv.status !== 'paid' && inv.status !== 'void' && (
+            <button className="linkish danger" style={{ marginTop: 14 }} onClick={() => props.onPatch(inv.id, { status: 'void', sequence_paused: true }, 'Invoice voided')}>Void this invoice</button>
+          )}
+        </div>
+      )}
+
+      {detailsOpen && (
       <div className="detail-grid">
         {/* Facts AP needs */}
         <div className="panel">
@@ -993,89 +1098,8 @@ function InvoiceDetail(props: {
           </form>
         </div>
 
-        {/* Status */}
-        <div className="panel">
-          <h3>Status</h3>
-          {inv.status === 'draft' && (
-            <>
-              <p className="hint">{ready ? `Everything's here. Hand it to ${BROKER_NAME} to email the building.` : `Finish the checklist so ${BROKER_NAME} has the AP email, PDF, W-9, and any broker registration.`}</p>
-              <button className="btn btn-dark btn-send" disabled={!ready} onClick={() => props.onPatch(inv.id, { status: 'with_broker', broker_sent_at: new Date().toISOString() }, `Handed to ${BROKER_NAME}`)}>
-                Handed to {BROKER_NAME}
-              </button>
-              <button className="linkish" style={{ marginTop: 10, display: 'block' }} disabled={busy === `send-${inv.id}` || !inv.ap_email} onClick={() => setConfirmSend(true)}>
-                {busy === `send-${inv.id}` ? 'Sending…' : 'Or email the building yourself now'}
-              </button>
-              <button className="linkish" style={{ marginTop: 8, display: 'block' }} onClick={() => props.onPatch(inv.id, { status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 }, 'Marked sent')}>Already emailed it yourself? Mark sent</button>
-            </>
-          )}
-
-          {inv.status === 'with_broker' && (
-            <>
-              <p className="hint">With {BROKER_NAME} since {shortDate(toEasternDate(inv.broker_sent_at))}. Bill to {inv.ap_email ?? 'no AP email'}{inv.ap_cc_emails?.length ? `, cc ${inv.ap_cc_emails.join(', ')}` : ''}.</p>
-              <button className="btn btn-dark btn-send" onClick={() => props.onPatch(inv.id, { status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 }, `Marked sent by ${BROKER_NAME}`)}>
-                {BROKER_NAME} sent it to the building
-              </button>
-              <button className="linkish" style={{ marginTop: 8 }} onClick={() => props.onPatch(inv.id, { status: 'draft', broker_sent_at: null }, 'Moved back to draft')}>Move back to draft</button>
-            </>
-          )}
-
-          {confirmSend && (
-            <div className="confirm-overlay" onClick={() => setConfirmSend(false)}>
-              <div className="confirm-modal" onClick={e => e.stopPropagation()}>
-                <p>Are you sure you want to send this invoice?</p>
-                <div className="confirm-actions">
-                  <button className="btn btn-dark" onClick={() => {
-                    setConfirmSend(false)
-                    props.onSend(inv)
-                  }}>Yes, send it</button>
-                  <button className="btn btn-ghost" onClick={() => setConfirmSend(false)}>Cancel</button>
-                </div>
-              </div>
-            </div>
-          )}
-          {(inv.status === 'sent' || inv.status === 'acknowledged' || inv.status === 'escalated') && (
-            <>
-              <div className="form">
-                <label>Payment ETA they gave you<input id={`eta-${inv.id}`} type="date" value={eta} onChange={e => setEta(e.target.value)} /></label>
-                <button className="btn btn-ghost" onClick={() => props.onPatch(inv.id, { status: 'acknowledged', acknowledged_at: inv.acknowledged_at ?? new Date().toISOString(), payment_eta: eta || null, sequence_paused: true }, 'Logged their response. Follow-ups paused.')}>They responded</button>
-              </div>
-              <div className="form" style={{ marginTop: 12 }}>
-                <div className="two">
-                  <label>Amount received<input id={`paid-amt-${inv.id}`} inputMode="decimal" value={paidAmount} onChange={e => setPaidAmount(e.target.value)} /></label>
-                  <label>Date received<input id={`paid-date-${inv.id}`} type="date" value={paidDate} onChange={e => setPaidDate(e.target.value)} /></label>
-                </div>
-                <button className="btn btn-green" onClick={() => {
-                  const amt = Number(paidAmount.replace(/[$,]/g, ''))
-                  if (!Number.isFinite(amt) || amt <= 0) return
-                  props.onPatch(inv.id, { status: 'paid', paid_amount: amt, paid_at: new Date(`${paidDate}T12:00:00-05:00`).toISOString(), sequence_paused: true }, 'Marked paid. Follow-ups stopped.')
-                }}>Mark paid</button>
-              </div>
-              <button className="btn btn-ghost" style={{ marginTop: 12 }} onClick={() => props.onPatch(inv.id, { sequence_paused: !inv.sequence_paused }, inv.sequence_paused ? 'Follow-ups resumed' : 'Follow-ups paused')}>
-                {inv.sequence_paused ? 'Resume follow-ups' : 'Pause follow-ups'}
-              </button>
-            </>
-          )}
-          {inv.status === 'paid' && (
-            <p>Paid {usd(inv.paid_amount ?? inv.amount)} on {shortDate(toEasternDate(inv.paid_at))}.{inv.paid_amount != null && inv.paid_amount < inv.amount ? <span className="bad-text"> Short {usd(inv.amount - inv.paid_amount)}.</span> : null}</p>
-          )}
-
-          <div className="form" style={{ marginTop: 14 }}>
-            <label>
-              Notes
-              <textarea id={`notes-${inv.id}`} rows={2} value={notes} onChange={e => setNotes(e.target.value)} onBlur={() => notes !== (inv.notes ?? '') && props.onPatch(inv.id, { notes }, 'Note saved')} placeholder="Who you spoke with, what they said" />
-            </label>
-          </div>
-
-          <h3 style={{ marginTop: 16 }}>Email history</h3>
-          {emails.length === 0
-            ? <p className="hint">No emails logged yet.</p>
-            : <ul className="log">{emails.map(e => <li key={e.id}><span className="mono">#{e.step}</span> {shortDate(toEasternDate(e.sent_at))} · {e.subject}{e.status !== 'sent' ? ` (${e.status})` : ''}</li>)}</ul>}
-
-          {inv.status !== 'paid' && inv.status !== 'void' && (
-            <button className="linkish danger" style={{ marginTop: 14 }} onClick={() => props.onPatch(inv.id, { status: 'void', sequence_paused: true }, 'Invoice voided')}>Void this invoice</button>
-          )}
-        </div>
       </div>
+      )}
     </div>
   )
 }
@@ -1164,8 +1188,8 @@ const css = `
 .pipe .dot { width:7px; height:7px; border-radius:50%; display:inline-block; }
 .agent-tag { margin-left:6px; padding:1px 7px; border-radius:999px; background:#F1F1EF; color:${C.muted}; font-size:10.5px; font-weight:700; vertical-align:2px; }
 .movein-pill { display:inline-flex; margin-left:6px; padding:2px 7px; border-radius:999px; font-size:10.5px; font-weight:700; white-space:nowrap; vertical-align:1px; }
-.facts .fact-input { font:13px "Inter",sans-serif; color:${C.ink}; background:#fff; border:1px solid ${C.border}; border-radius:6px; padding:3px 7px; width:100%; outline:none; }
-.facts .fact-input:focus { border-color:${C.pink}; }
+.fact-input { font:13px "Inter",sans-serif; color:${C.ink}; background:#fff; border:1px solid ${C.border}; border-radius:6px; padding:3px 7px; width:100%; outline:none; }
+.fact-input:focus { border-color:${C.pink}; }
 .facts dd { display:flex; align-items:center; gap:0; flex-wrap:wrap; }
 .facts .bill-to { display:flex; flex-direction:column; gap:4px; width:100%; }
 .ar { background:${C.bg}; color:${C.text}; font-family:"Inter",sans-serif; min-height:100vh; }
@@ -1251,7 +1275,12 @@ body { margin:0; }
 }
 
 .detail { border-top:1px solid ${C.border}; padding:16px; background:#FCFCFB; }
-.detail-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.next { margin-bottom:10px; }
+.next-row { margin-bottom:8px; }
+.next-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+.next p.next-row { margin:0; font-size:13px; }
+.detail-toggles { margin-bottom:4px; font-size:13px; }
+.detail-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-top:12px; }
 @media (max-width:860px){ .detail-grid { grid-template-columns:1fr; } }
 .panel { background:#fff; border:1px solid ${C.border}; border-radius:12px; padding:14px; min-width:0; }
 .panel h3 { font-size:11px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:${C.faint}; margin:0 0 10px; display:flex; align-items:center; gap:8px; }
