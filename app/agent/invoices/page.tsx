@@ -7,10 +7,12 @@ import { createClient } from '@/lib/supabase/client'
 
 // ── /agent/invoices — Accounts Receivable ─────────────────────────────────────
 // Every agent sees only their own invoices (enforced by Supabase RLS on agent_id).
+// The owner (Don) also sees every agent's invoices and can filter by agent.
+// Flow: Draft → With Jose (broker emails the building) → Sent → Paid.
 // Nothing on this page emails a building yet. The Mon/Fri follow-up sequence is
 // switched on separately once Don approves it.
 
-type Status = 'draft' | 'sent' | 'acknowledged' | 'paid' | 'escalated' | 'void'
+type Status = 'draft' | 'with_broker' | 'sent' | 'acknowledged' | 'paid' | 'escalated' | 'void'
 
 type Invoice = {
   id: number
@@ -34,6 +36,7 @@ type Invoice = {
   sequence_step: number
   sequence_paused: boolean
   sent_at: string | null
+  broker_sent_at: string | null
   last_email_at: string | null
   acknowledged_at: string | null
   payment_eta: string | null
@@ -48,7 +51,16 @@ type ApContact = { building_id: string; ap_name: string | null; ap_email: string
 type ClosedDeal = { id: number; name: string; building_name: string | null; unit: string | null; commission_actual: number | null; closed_at: string | null }
 
 type AuthStatus = 'loading' | 'idle' | 'denied' | 'approved'
-type Filter = 'all' | 'draft' | 'open' | 'overdue' | 'paid'
+type Filter = 'all' | 'needs' | 'ready' | 'jose' | 'open' | 'overdue' | 'paid'
+type AgentView = 'all' | 'don' | 'seb'
+
+const OWNER_EMAIL = 'doguhankar1@gmail.com'
+const BROKER_NAME = 'Jose'
+const AGENT_LABEL: Record<string, string> = {
+  'doguhankar1@gmail.com': 'Don',
+  'seb@miamiapartmentguy.com': 'Seb',
+}
+const agentLabel = (email: string) => AGENT_LABEL[email.toLowerCase()] ?? email.split('@')[0]
 
 const BUCKET = 'invoices'
 const W9_PATH = '_shared/w9.pdf'
@@ -114,6 +126,7 @@ function agingTone(inv: Invoice, today: string): 'green' | 'amber' | 'red' | 'gr
 
 const STATUS_LABEL: Record<Status, string> = {
   draft: 'Draft',
+  with_broker: `With ${BROKER_NAME}`,
   sent: 'Sent',
   acknowledged: 'Acknowledged',
   paid: 'Paid',
@@ -122,6 +135,7 @@ const STATUS_LABEL: Record<Status, string> = {
 }
 const STATUS_TONE: Record<Status, [string, string]> = {
   draft: ['#F1F1EF', C.muted],
+  with_broker: [C.pinkSoft, C.pink],
   sent: [C.indigoSoft, C.indigo],
   acknowledged: [C.amberSoft, C.amber],
   paid: [C.greenSoft, C.green],
@@ -144,6 +158,7 @@ export default function InvoicesPage() {
   const [apContacts, setApContacts] = useState<Record<string, ApContact>>({})
   const [w9OnFile, setW9OnFile] = useState(false)
   const [filter, setFilter] = useState<Filter>('all')
+  const [agentView, setAgentView] = useState<AgentView>('all')
   const [query, setQuery] = useState('')
   const [openId, setOpenId] = useState<number | null>(null)
   const [toast, setToast] = useState<string | null>(null)
@@ -211,8 +226,14 @@ export default function InvoicesPage() {
   }, [load])
 
   // ── derived ────────────────────────────────────────────────────────────────
-  const live = invoices.filter(i => i.status !== 'void')
-  const billed = live.filter(i => i.status !== 'draft')
+  const isOwner = user?.email === OWNER_EMAIL
+  const scoped = useMemo(() => invoices.filter(i => {
+    if (!isOwner || agentView === 'all') return true
+    const owner = i.agent_id.toLowerCase()
+    return agentView === 'don' ? owner === OWNER_EMAIL : owner !== OWNER_EMAIL
+  }), [invoices, isOwner, agentView])
+  const live = scoped.filter(i => i.status !== 'void')
+  const billed = live.filter(i => i.status !== 'draft' && i.status !== 'with_broker')
   const paid = live.filter(i => i.status === 'paid')
   const open = live.filter(i => i.status === 'sent' || i.status === 'acknowledged' || i.status === 'escalated')
   const overdue = open.filter(i => isOverdue(i, today))
@@ -220,30 +241,54 @@ export default function InvoicesPage() {
   const collected = paid.reduce((s, i) => s + (i.paid_amount ?? i.amount), 0)
   const outstanding = open.reduce((s, i) => s + i.amount, 0)
   const drafts = live.filter(i => i.status === 'draft')
+  const withJose = live.filter(i => i.status === 'with_broker')
   const monthKey = today.slice(0, 7)
   const collectedThisMonth = paid.filter(i => (toEasternDate(i.paid_at) ?? '').startsWith(monthKey))
   const gciThisMonth = collectedThisMonth.reduce((s, i) => s + (i.paid_amount ?? i.amount), 0)
   const collectionRate = totalBilled > 0 ? Math.round((collected / totalBilled) * 100) : 0
 
+  const readyIds = useMemo(() => {
+    const ids = new Set<number>()
+    for (const inv of scoped) {
+      const atts = attachments.filter(a => a.invoice_id === inv.id)
+      const ok = !!inv.ap_email && atts.some(a => a.kind === 'invoice_pdf') && w9OnFile
+        && (!inv.broker_reg_required || atts.some(a => a.kind === 'broker_reg'))
+      if (ok) ids.add(inv.id)
+    }
+    return ids
+  }, [scoped, attachments, w9OnFile])
+  const needsInfo = drafts.filter(i => !readyIds.has(i.id))
+  const readyForJose = drafts.filter(i => readyIds.has(i.id))
+  const sum = (list: Invoice[]) => list.reduce((s, i) => s + i.amount, 0)
+  const pipeline: { key: Filter; label: string; list: Invoice[]; color: string }[] = [
+    { key: 'needs', label: 'Needs info', list: needsInfo, color: C.red },
+    { key: 'ready', label: `Ready for ${BROKER_NAME}`, list: readyForJose, color: C.green },
+    { key: 'jose', label: `With ${BROKER_NAME}`, list: withJose, color: C.pink },
+    { key: 'open', label: 'At building', list: open, color: C.indigo },
+    { key: 'paid', label: 'Paid', list: paid, color: C.green },
+  ]
+
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase()
-    return invoices
+    return scoped
       .filter(i => {
-        if (filter === 'draft') return i.status === 'draft'
+        if (filter === 'needs') return i.status === 'draft' && !readyIds.has(i.id)
+        if (filter === 'ready') return i.status === 'draft' && readyIds.has(i.id)
+        if (filter === 'jose') return i.status === 'with_broker'
         if (filter === 'open') return i.status === 'sent' || i.status === 'acknowledged' || i.status === 'escalated'
         if (filter === 'overdue') return isOverdue(i, today)
         if (filter === 'paid') return i.status === 'paid'
         return i.status !== 'void'
       })
-      .filter(i => !q || [i.invoice_number, i.tenant_name, i.building_name, i.unit_number].some(v => v?.toLowerCase().includes(q)))
+      .filter(i => !q || [i.invoice_number, i.tenant_name, i.building_name, i.unit_number, agentLabel(i.agent_id)].some(v => v?.toLowerCase().includes(q)))
       .sort((a, b) => {
         // unpaid first, oldest first within unpaid; paid at the bottom newest first
-        const rank = (i: Invoice) => (i.status === 'paid' ? 2 : i.status === 'draft' ? 0 : 1)
+        const rank = (i: Invoice) => (i.status === 'paid' ? 2 : i.status === 'draft' || i.status === 'with_broker' ? 0 : 1)
         if (rank(a) !== rank(b)) return rank(a) - rank(b)
         if (a.status === 'paid') return (b.paid_at ?? '').localeCompare(a.paid_at ?? '')
         return a.invoice_date.localeCompare(b.invoice_date)
       })
-  }, [invoices, filter, query, today])
+  }, [scoped, filter, query, today, readyIds])
 
   const readiness = (inv: Invoice) => {
     const atts = attachments.filter(a => a.invoice_id === inv.id)
@@ -464,7 +509,7 @@ export default function InvoicesPage() {
         <div className="ar-head">
           <div>
             <h1>Invoices <span>· {live.length}</span></h1>
-            <p>Every invoice you send, tracked until it's paid.</p>
+            <p>{isOwner ? `Yours and Seb's, from draft to ${BROKER_NAME} to paid.` : "Every invoice you send, tracked until it's paid."}</p>
           </div>
           <button className="btn btn-pink" onClick={openNew}>+ New invoice</button>
         </div>
@@ -472,6 +517,24 @@ export default function InvoicesPage() {
         <div className="ar-banner">
           <strong>Follow-ups are off.</strong> Nothing on this page emails a building yet. Get each invoice ready here. The Monday/Friday 9am follow-ups turn on once you approve them.
         </div>
+
+        {isOwner && (
+          <div className="seg" style={{ width: 'fit-content', marginBottom: 12 }} role="group" aria-label="Agent">
+            {([['all', 'Everyone'], ['don', 'Don'], ['seb', 'Seb']] as [AgentView, string][]).map(([k, label]) => (
+              <button key={k} className={agentView === k ? 'on' : ''} onClick={() => setAgentView(k)}>{label}</button>
+            ))}
+          </div>
+        )}
+
+        <section className="ar-pipe" aria-label="Invoice pipeline">
+          {pipeline.map(stage => (
+            <button key={stage.key} className={`pipe ${filter === stage.key ? 'on' : ''}`} onClick={() => setFilter(filter === stage.key ? 'all' : stage.key)}>
+              <span className="pipe-label"><span className="dot" style={{ background: stage.color }} />{stage.label}</span>
+              <strong>{stage.list.length}</strong>
+              <span className="muted">{usdWhole(sum(stage.list))}</span>
+            </button>
+          ))}
+        </section>
 
         <section className="ar-tiles">
           <Tile label="Billed" value={usdWhole(totalBilled)} sub={`${billed.length} invoice${billed.length === 1 ? '' : 's'} sent`} />
@@ -498,8 +561,8 @@ export default function InvoicesPage() {
         <div className="ar-filters">
           <input className="ar-search" placeholder="Search tenant, building, invoice #…" value={query} onChange={e => setQuery(e.target.value)} />
           <div className="seg">
-            {(['all', 'draft', 'open', 'overdue', 'paid'] as Filter[]).map(f => {
-              const count = f === 'draft' ? drafts.length : f === 'open' ? open.length : f === 'overdue' ? overdue.length : f === 'paid' ? paid.length : live.length
+            {(['all', 'overdue'] as Filter[]).map(f => {
+              const count = f === 'overdue' ? overdue.length : live.length
               return (
                 <button key={f} className={filter === f ? 'on' : ''} onClick={() => setFilter(f)}>
                   {f[0].toUpperCase() + f.slice(1)} <span>{count}</span>
@@ -529,6 +592,7 @@ export default function InvoicesPage() {
               inv.status === 'paid' ? `Paid ${shortDate(toEasternDate(inv.paid_at))}`
               : isOverdue(inv, today) ? `${overdueDays}d overdue`
               : inv.status === 'draft' ? 'Not sent'
+              : inv.status === 'with_broker' ? `${BROKER_NAME} · ${Math.max(0, daysBetween(toEasternDate(inv.broker_sent_at) ?? today, today))}d`
               : `${age} day${age === 1 ? '' : 's'}`
             return (
               <article key={inv.id} className={`inv tone-${tone} ${isOpen ? 'open' : ''}`}>
@@ -538,13 +602,13 @@ export default function InvoicesPage() {
                     <span className="badge" style={{ background: sBg, color: sFg }}>{STATUS_LABEL[inv.status]}{inv.sequence_paused && inv.status !== 'paid' ? ' · paused' : ''}</span>
                   </div>
                   <div className="c-who">
-                    <strong>{inv.tenant_name}</strong>
+                    <strong>{inv.tenant_name}{isOwner && <span className="agent-tag">{agentLabel(inv.agent_id)}</span>}</strong>
                     <span>{inv.building_name} · Unit {inv.unit_number}</span>
                   </div>
                   <div className="c-amt">{usd(inv.amount)}</div>
                   <div className="c-dates">
                     <span>Due {shortDate(inv.due_date)}</span>
-                    <span className="muted">{inv.sent_at ? `Sent ${shortDate(toEasternDate(inv.sent_at))}` : `Made ${shortDate(inv.invoice_date)}`}</span>
+                    <span className="muted">{inv.sent_at ? `Sent ${shortDate(toEasternDate(inv.sent_at))}` : inv.broker_sent_at ? `To ${BROKER_NAME} ${shortDate(toEasternDate(inv.broker_sent_at))}` : `Made ${shortDate(inv.invoice_date)}`}</span>
                   </div>
                   <div className="c-age">
                     <span className="chip" style={{ background: aBg, color: aFg }}>{ageLabel}</span>
@@ -731,11 +795,24 @@ function InvoiceDetail(props: {
           <h3>Status</h3>
           {inv.status === 'draft' && (
             <>
-              <p className="hint">Emails the AP contact with the invoice, W-9, and broker registration attached.</p>
-              <button className="btn btn-dark btn-send" disabled={busy === `send-${inv.id}` || !inv.ap_email} onClick={() => setConfirmSend(true)}>
-                {busy === `send-${inv.id}` ? 'Sending…' : 'Send Invoice Now'}
+              <p className="hint">{ready ? `Everything's here. Hand it to ${BROKER_NAME} to email the building.` : `Finish the checklist so ${BROKER_NAME} has the AP email, PDF, W-9, and any broker registration.`}</p>
+              <button className="btn btn-dark btn-send" disabled={!ready} onClick={() => props.onPatch(inv.id, { status: 'with_broker', broker_sent_at: new Date().toISOString() }, `Handed to ${BROKER_NAME}`)}>
+                Handed to {BROKER_NAME}
+              </button>
+              <button className="linkish" style={{ marginTop: 8 }} disabled={busy === `send-${inv.id}` || !inv.ap_email} onClick={() => setConfirmSend(true)}>
+                {busy === `send-${inv.id}` ? 'Sending…' : 'Or email the building yourself now'}
               </button>
               <button className="linkish" style={{ marginTop: 8 }} onClick={() => props.onPatch(inv.id, { status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 }, 'Marked sent')}>Already emailed it yourself? Mark sent</button>
+            </>
+          )}
+
+          {inv.status === 'with_broker' && (
+            <>
+              <p className="hint">With {BROKER_NAME} since {shortDate(toEasternDate(inv.broker_sent_at))}. Bill to {inv.ap_email ?? 'no AP email'}{inv.ap_cc_emails?.length ? `, cc ${inv.ap_cc_emails.join(', ')}` : ''}.</p>
+              <button className="btn btn-dark btn-send" onClick={() => props.onPatch(inv.id, { status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 }, `Marked sent by ${BROKER_NAME}`)}>
+                {BROKER_NAME} sent it to the building
+              </button>
+              <button className="linkish" style={{ marginTop: 8 }} onClick={() => props.onPatch(inv.id, { status: 'draft', broker_sent_at: null }, 'Moved back to draft')}>Move back to draft</button>
             </>
           )}
 
@@ -832,6 +909,14 @@ function Strip({ label, value, note }: { label: string; value: string; note: str
 }
 
 const css = `
+.ar-pipe { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; margin-bottom:12px; }
+@media (max-width:860px){ .ar-pipe { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+.pipe { display:flex; flex-direction:column; gap:2px; text-align:left; background:#fff; border:1px solid ${C.border}; border-radius:12px; padding:10px 12px; cursor:pointer; font:500 12px "Inter",sans-serif; color:${C.muted}; }
+.pipe strong { font-size:20px; color:${C.ink}; }
+.pipe.on { border-color:${C.ink}; box-shadow:0 0 0 1px ${C.ink}; }
+.pipe-label { display:flex; align-items:center; gap:6px; font-weight:600; }
+.pipe .dot { width:7px; height:7px; border-radius:50%; display:inline-block; }
+.agent-tag { margin-left:6px; padding:1px 7px; border-radius:999px; background:#F1F1EF; color:${C.muted}; font-size:10.5px; font-weight:700; vertical-align:2px; }
 .ar { background:${C.bg}; color:${C.text}; font-family:"Inter",sans-serif; min-height:100vh; }
 .ar *, .ar *::before, .ar *::after { box-sizing:border-box; }
 body { margin:0; }
