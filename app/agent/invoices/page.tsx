@@ -38,6 +38,7 @@ type Invoice = {
   sent_at: string | null
   broker_sent_at: string | null
   lead_type: 'company' | 'personal'
+  pdf_stale: boolean
   last_email_at: string | null
   acknowledged_at: string | null
   payment_eta: string | null
@@ -233,7 +234,15 @@ export default function InvoicesPage() {
         setAuthStatus('idle')
       }
     })
-    return () => subscription?.unsubscribe()
+    // CRM edits sync into invoices in the database; pick them up when you come back to this tab.
+    const onFocus = () => { if (document.visibilityState === 'visible') load() }
+    document.addEventListener('visibilitychange', onFocus)
+    window.addEventListener('focus', onFocus)
+    return () => {
+      subscription?.unsubscribe()
+      document.removeEventListener('visibilitychange', onFocus)
+      window.removeEventListener('focus', onFocus)
+    }
   }, [load])
 
   // ── derived ────────────────────────────────────────────────────────────────
@@ -261,7 +270,7 @@ export default function InvoicesPage() {
     const ids = new Set<number>()
     for (const inv of scoped) {
       const atts = attachments.filter(a => a.invoice_id === inv.id)
-      const ok = !!inv.ap_email && atts.some(a => a.kind === 'invoice_pdf') && w9OnFile
+      const ok = !!inv.ap_email && atts.some(a => a.kind === 'invoice_pdf') && !inv.pdf_stale && w9OnFile
         && (!inv.broker_reg_required || atts.some(a => a.kind === 'broker_reg'))
       if (ok) ids.add(inv.id)
     }
@@ -305,7 +314,7 @@ export default function InvoicesPage() {
     const atts = attachments.filter(a => a.invoice_id === inv.id)
     const checks = [
       { label: 'AP email', ok: !!inv.ap_email },
-      { label: 'Invoice PDF', ok: atts.some(a => a.kind === 'invoice_pdf') },
+      { label: inv.pdf_stale ? 'Invoice PDF (out of date, regenerate)' : 'Invoice PDF', ok: atts.some(a => a.kind === 'invoice_pdf') && !inv.pdf_stale },
       { label: 'W-9', ok: w9OnFile },
       { label: 'Broker registration', ok: !inv.broker_reg_required || atts.some(a => a.kind === 'broker_reg'), na: !inv.broker_reg_required },
     ]
@@ -790,7 +799,8 @@ function InvoiceDetail(props: {
             <dt>Due</dt><dd>{shortDate(inv.due_date)}</dd>
           </dl>
           {pdf && <button className="btn btn-ghost" onClick={() => props.onOpenFile(pdf.storage_path)}>View invoice PDF</button>}
-          {pdf && <button className="btn btn-ghost" onClick={() => props.onRegen(inv)}>Regenerate PDF</button>}
+          {pdf && inv.pdf_stale && <p className="hint bad-text">Deal details changed since this PDF was made. Regenerate before it goes to {BROKER_NAME}.</p>}
+          {pdf && <button className={`btn ${inv.pdf_stale ? 'btn-dark' : 'btn-ghost'}`} onClick={() => props.onRegen(inv)}>Regenerate PDF</button>}
         </div>
 
         {/* Send checklist */}
