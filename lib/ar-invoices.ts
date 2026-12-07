@@ -76,7 +76,8 @@ export async function createInvoiceFromLead(admin: SupabaseClient, lead: ClosedL
   ])
 
   const invoiceDate = todayEastern()
-  const dueDate = addDays(invoiceDate, PAYMENT_TERMS_DAYS)
+  // Due 30 days after the tenant actually moves in (lease start), not 30 days after we draft the invoice.
+  const dueDate = addDays(lead.lease_start ?? invoiceDate, PAYMENT_TERMS_DAYS)
   const agent = await resolveInvoiceAgent(admin, lead.agent_id)
 
   let invoiceNumber = existing?.invoice_number as string | undefined

@@ -126,6 +126,17 @@ function toEasternDate(ts: string | null) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date(ts))
 }
 
+// Hot-pink "not moved in yet" until the lease-start date arrives, then green "moved in".
+function MoveInPill({ leaseStart, today }: { leaseStart: string | null; today: string }) {
+  if (!leaseStart) return null
+  const movedIn = today >= leaseStart
+  return (
+    <span className="movein-pill" style={{ background: movedIn ? C.greenSoft : C.pinkSoft, color: movedIn ? C.green : C.pink }}>
+      {movedIn ? 'moved in' : 'not moved in yet'}
+    </span>
+  )
+}
+
 // Age counts from when the building actually got it; drafts count from invoice date.
 function ageOf(inv: Invoice, today: string) {
   const start = toEasternDate(inv.sent_at) ?? inv.invoice_date
@@ -644,7 +655,7 @@ export default function InvoicesPage() {
                     <span className="badge" style={{ background: sBg, color: sFg }}>{STATUS_LABEL[inv.status]}</span>
                     {inv.status === 'draft' && <span className={`chip ${ready ? 'chip-ready' : 'chip-todo'}`} style={{ marginLeft: 4 }}>{ready ? 'Ready' : `${checks.filter(c => !c.ok).length} to do`}</span>}
                   </td>
-                  <td>{cellDate(inv.lease_start)}</td>
+                  <td>{cellDate(inv.lease_start)}<MoveInPill leaseStart={inv.lease_start} today={today} /></td>
                   <td className={overdueNow ? 'bad-text' : ''}>{cellDate(inv.due_date)}{overdueNow ? ` · ${daysBetween(inv.due_date, today)}d late` : ''}</td>
                   <td className="num">{followUps}</td>
                   <td>{inv.status === 'paid' ? <span className="ok-text">Yes · {cellDate(toEasternDate(inv.paid_at))}</span> : <span className="muted">No</span>}</td>
@@ -775,6 +786,7 @@ function InvoiceDetail(props: {
   const [paidDate, setPaidDate] = useState(today)
   const [eta, setEta] = useState(inv.payment_eta ?? '')
   const [notes, setNotes] = useState(inv.notes ?? '')
+  const [unit, setUnit] = useState(inv.unit_number === 'n/a' ? '' : inv.unit_number)
   const [confirmSend, setConfirmSend] = useState(false)
 
   const pdf = attachments.find(a => a.kind === 'invoice_pdf')
@@ -789,8 +801,19 @@ function InvoiceDetail(props: {
           <h3>Invoice</h3>
           <dl className="facts">
             <dt>Tenant</dt><dd>{inv.tenant_name}</dd>
-            <dt>Unit</dt><dd>{inv.unit_number}</dd>
-            <dt>Lease start</dt><dd>{shortDate(inv.lease_start)}</dd>
+            <dt>Unit</dt><dd>
+              <input
+                className="unit-input"
+                value={unit}
+                onChange={e => setUnit(e.target.value)}
+                onBlur={() => {
+                  const v = unit.trim() || 'n/a'
+                  if (v !== inv.unit_number) props.onPatch(inv.id, { unit_number: v }, 'Unit saved')
+                }}
+                placeholder="e.g. 307"
+              />
+            </dd>
+            <dt>Lease start</dt><dd>{shortDate(inv.lease_start)}<MoveInPill leaseStart={inv.lease_start} today={today} /></dd>
             <dt>Lease term</dt><dd>{inv.lease_term_months} months</dd>
             <dt>Bill to</dt><dd>{inv.building_name}{inv.building_address ? <><br /><span className="muted">{inv.building_address}</span></> : null}</dd>
             <dt>Amount</dt><dd><strong>{usd(inv.amount)}</strong></dd>
@@ -1030,6 +1053,9 @@ const css = `
 .pipe-label { display:flex; align-items:center; gap:6px; font-weight:600; }
 .pipe .dot { width:7px; height:7px; border-radius:50%; display:inline-block; }
 .agent-tag { margin-left:6px; padding:1px 7px; border-radius:999px; background:#F1F1EF; color:${C.muted}; font-size:10.5px; font-weight:700; vertical-align:2px; }
+.movein-pill { display:inline-flex; margin-left:6px; padding:2px 7px; border-radius:999px; font-size:10.5px; font-weight:700; white-space:nowrap; vertical-align:1px; }
+.facts .unit-input { font:13px "Inter",sans-serif; color:${C.ink}; background:#fff; border:1px solid ${C.border}; border-radius:6px; padding:3px 7px; width:100px; outline:none; }
+.facts .unit-input:focus { border-color:${C.pink}; }
 .ar { background:${C.bg}; color:${C.text}; font-family:"Inter",sans-serif; min-height:100vh; }
 .ar *, .ar *::before, .ar *::after { box-sizing:border-box; }
 body { margin:0; }
