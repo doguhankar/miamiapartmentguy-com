@@ -55,6 +55,8 @@ type ClosedDeal = { id: number; name: string; building_name: string | null; unit
 type AuthStatus = 'loading' | 'idle' | 'denied' | 'approved'
 type Filter = 'all' | 'needs' | 'ready' | 'jose' | 'open' | 'overdue' | 'paid'
 type AgentView = 'mine' | 'seb' | 'owner'
+type SortKey = 'client' | 'building' | 'amount' | 'status' | 'movein' | 'due' | 'followups' | 'received' | 'agentcut' | 'companycut'
+const STATUS_ORDER: Record<Status, number> = { draft: 0, with_broker: 1, sent: 2, acknowledged: 3, escalated: 4, paid: 5, void: 6 }
 
 // Agent split on agent-closed deals. Don's own deals aren't split.
 const AGENT_PCT = { company: 0.6, personal: 0.8 } as const
@@ -114,6 +116,11 @@ function shortDate(iso: string | null) {
   const d = new Date(Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10)))
   return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
 }
+// Spreadsheet cells: 12/08/26
+function cellDate(iso: string | null) {
+  if (!iso) return '—'
+  return `${iso.slice(5, 7)}/${iso.slice(8, 10)}/${iso.slice(2, 4)}`
+}
 function toEasternDate(ts: string | null) {
   if (!ts) return null
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date(ts))
@@ -171,6 +178,8 @@ export default function InvoicesPage() {
   const [w9OnFile, setW9OnFile] = useState(false)
   const [filter, setFilter] = useState<Filter>('all')
   const [agentView, setAgentView] = useState<AgentView>('owner')
+  const [sortKey, setSortKey] = useState<SortKey>('due')
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
   const [query, setQuery] = useState('')
   const [openId, setOpenId] = useState<number | null>(null)
   const [toast, setToast] = useState<string | null>(null)
@@ -309,6 +318,29 @@ export default function InvoicesPage() {
         return a.invoice_date.localeCompare(b.invoice_date)
       })
   }, [scoped, filter, query, today, readyIds])
+
+  const sentFollowUps = (id: number) => emails.filter(e => e.invoice_id === id && e.status === 'sent').length
+  const sorted = useMemo(() => {
+    const val = (i: Invoice): string | number => {
+      switch (sortKey) {
+        case 'client': return i.tenant_name.toLowerCase()
+        case 'building': return `${i.building_name} ${i.unit_number}`.toLowerCase()
+        case 'amount': return i.amount
+        case 'status': return STATUS_ORDER[i.status]
+        case 'movein': return i.lease_start ?? ''
+        case 'due': return i.due_date
+        case 'followups': return emails.filter(e => e.invoice_id === i.id && e.status === 'sent').length
+        case 'received': return i.paid_at ?? ''
+        case 'agentcut': return isDonDeal(i) ? -1 : splitOf(i).agent
+        case 'companycut': return isDonDeal(i) ? -1 : splitOf(i).company
+      }
+    }
+    const dir = sortDir === 'asc' ? 1 : -1
+    return [...visible].sort((a, b) => {
+      const x = val(a), y = val(b)
+      return (x < y ? -1 : x > y ? 1 : a.id - b.id) * dir
+    })
+  }, [visible, sortKey, sortDir, emails])
 
   const readiness = (inv: Invoice) => {
     const atts = attachments.filter(a => a.invoice_id === inv.id)
@@ -534,154 +566,104 @@ export default function InvoicesPage() {
           <button className="btn btn-pink" onClick={openNew}>+ New invoice</button>
         </div>
 
-        <div className="ar-banner">
-          <strong>Follow-ups are off.</strong> Nothing on this page emails a building yet. Get each invoice ready here. The Monday/Friday 9am follow-ups turn on once you approve them.
+        <div className="xl-bar">
+          {isOwner && (
+            <div className="seg" role="group" aria-label="View">
+              {([['mine', 'My invoices'], ['seb', "Seb's"], ['owner', 'Owner · splits']] as [AgentView, string][]).map(([k, label]) => (
+                <button key={k} className={agentView === k ? 'on' : ''} onClick={() => setAgentView(k)}>{label}</button>
+              ))}
+            </div>
+          )}
+          <input className="ar-search" placeholder="Search client, building, invoice #…" value={query} onChange={e => setQuery(e.target.value)} />
         </div>
 
-        {isOwner && (
-          <div className="seg" style={{ width: 'fit-content', marginBottom: 12 }} role="group" aria-label="Agent">
-            {([['mine', 'My invoices'], ['seb', "Seb's"], ['owner', 'Owner · splits']] as [AgentView, string][]).map(([k, label]) => (
-              <button key={k} className={agentView === k ? 'on' : ''} onClick={() => setAgentView(k)}>{label}</button>
-            ))}
-          </div>
-        )}
-
-        {(() => {
-          const agentDeals = live.filter(i => !isDonDeal(i))
-          if (!agentDeals.length || (isOwner && agentView === 'mine')) return null
-          const agentCut = agentDeals.reduce((s, i) => s + splitOf(i).agent, 0)
-          const companyCut = agentDeals.reduce((s, i) => s + splitOf(i).company, 0)
-          return (
-            <div className="ar-split">
-              {isOwner
-                ? <><span>Seb's cut <strong>{usd(agentCut)}</strong></span><span>Company cut <strong>{usd(companyCut)}</strong></span><span className="muted">on {usdWhole(sum(agentDeals))} billed by Seb</span></>
-                : <><span>Your cut <strong>{usd(agentCut)}</strong></span><span className="muted">of {usdWhole(sum(agentDeals))} billed</span></>}
-            </div>
-          )
-        })()}
-
-        <section className="ar-pipe" aria-label="Invoice pipeline">
-          {pipeline.map(stage => (
-            <button key={stage.key} className={`pipe ${filter === stage.key ? 'on' : ''}`} onClick={() => setFilter(filter === stage.key ? 'all' : stage.key)}>
-              <span className="pipe-label"><span className="dot" style={{ background: stage.color }} />{stage.label}</span>
-              <strong>{stage.list.length}</strong>
-              <span className="muted">{usdWhole(sum(stage.list))}</span>
+        <div className="xl-tabs" role="tablist" aria-label="Status">
+          {([{ key: 'all', label: 'All', list: live }, ...pipeline, { key: 'overdue', label: 'Overdue', list: overdue }] as { key: Filter; label: string; list: Invoice[] }[]).map(t => (
+            <button key={t.key} role="tab" aria-selected={filter === t.key} className={filter === t.key ? 'on' : ''} onClick={() => setFilter(t.key)}>
+              {t.label} <span>{t.list.length}</span>
             </button>
           ))}
-        </section>
-
-        <section className="ar-tiles">
-          <Tile label="Billed" value={usdWhole(totalBilled)} sub={`${billed.length} invoice${billed.length === 1 ? '' : 's'} sent`} />
-          <Tile label="Collected" value={usdWhole(collected)} sub={`${paid.length} paid`} color={C.green} bar={totalBilled ? collected / totalBilled : 0} />
-          <Tile label="Outstanding" value={usdWhole(outstanding)} sub={`${open.length} open`} color={outstanding ? C.amber : C.ink} />
-          <Tile label="Overdue" value={String(overdue.length)} sub={overdue.length ? usdWhole(overdue.reduce((s, i) => s + i.amount, 0)) + ' past due' : 'None past due'} color={overdue.length ? C.red : C.ink} />
-        </section>
-
-        <section className="ar-w9">
-          <div>
-            <span className={`dot ${w9OnFile ? 'ok' : 'bad'}`} />
-            <strong>W-9 (305 International Realty LLC)</strong>
-            <span className="muted">{w9OnFile ? ' On file. Attaches to every invoice.' : ' Not on file. Upload it once and it goes out with every invoice.'}</span>
-          </div>
-          <div className="row-gap">
-            {w9OnFile && <button className="btn btn-ghost" onClick={() => openFile(W9_PATH)}>View</button>}
-            <label className="btn btn-ghost">
-              {busy === 'w9' ? 'Uploading…' : w9OnFile ? 'Replace' : 'Upload W-9'}
-              <input type="file" accept="application/pdf,.pdf" hidden onChange={e => { const f = e.target.files?.[0]; if (f) uploadW9(f); e.target.value = '' }} />
-            </label>
-          </div>
-        </section>
-
-        <div className="ar-filters">
-          <input className="ar-search" placeholder="Search tenant, building, invoice #…" value={query} onChange={e => setQuery(e.target.value)} />
-          <div className="seg">
-            {(['all', 'overdue'] as Filter[]).map(f => {
-              const count = f === 'overdue' ? overdue.length : live.length
-              return (
-                <button key={f} className={filter === f ? 'on' : ''} onClick={() => setFilter(f)}>
-                  {f[0].toUpperCase() + f.slice(1)} <span>{count}</span>
-                </button>
-              )
-            })}
-          </div>
         </div>
 
-        <section className="ar-list">
-          {visible.length === 0 ? (
-            <div className="ar-empty">
-              {invoices.length === 0
-                ? <>No invoices yet. Close a deal in your pipeline and its invoice shows up here as a draft, or tap <strong>+ New invoice</strong> to make one from a deal you already closed.</>
-                : 'Nothing matches this filter.'}
-            </div>
-          ) : (
-          <div className="tbl-wrap">
-          <table className="tbl">
+        {visible.length === 0 ? (
+          <div className="ar-empty">
+            {invoices.length === 0
+              ? <>No invoices yet. Close a deal in your pipeline and its invoice shows up here as a draft, or tap <strong>+ New invoice</strong> to make one from a deal you already closed.</>
+              : 'Nothing matches this filter.'}
+          </div>
+        ) : (() => {
+          const columns: { key: SortKey | null; label: string; num?: boolean; show: boolean }[] = [
+            { key: 'client', label: 'Client name', show: true },
+            { key: 'building', label: 'Building', show: true },
+            { key: 'amount', label: 'Invoice', num: true, show: true },
+            { key: 'status', label: 'Status', show: true },
+            { key: 'movein', label: 'Move in date', show: true },
+            { key: 'due', label: 'Invoice due date', show: true },
+            { key: 'followups', label: 'Follow up emails', num: true, show: true },
+            { key: 'received', label: 'Received?', show: true },
+            { key: null, label: 'Split', show: showSplits },
+            { key: 'agentcut', label: isOwner ? "Seb's cut" : 'Your cut', num: true, show: showSplits },
+            { key: 'companycut', label: 'Company cut', num: true, show: showSplits && isOwner },
+          ]
+          const shown = columns.filter(c => c.show)
+          const agentRows = visible.filter(i => !isDonDeal(i))
+          return (
+          <div className="xl-wrap">
+          <table className="xl">
             <thead>
               <tr>
-                <th>Client name</th>
-                <th>Invoice</th>
-                <th>Move in date</th>
-                <th>Invoice due date</th>
-                <th>Follow up emails</th>
-                <th>Received?</th>
-                {showSplits && <th>Split</th>}
-                {showSplits && <th>{isOwner ? "Seb's cut" : 'Your cut'}</th>}
-                {showSplits && isOwner && <th>Company cut</th>}
+                <th className="rn" aria-label="Row" />
+                {shown.map(c => (
+                  <th key={c.label} className={c.num ? 'num' : ''} aria-sort={c.key && sortKey === c.key ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}>
+                    {c.key ? (
+                      <button className="sort" onClick={() => { if (sortKey === c.key) setSortDir(d => d === 'asc' ? 'desc' : 'asc'); else { setSortKey(c.key!); setSortDir('asc') } }}>
+                        {c.label}<span className="arrow">{sortKey === c.key ? (sortDir === 'asc' ? '▲' : '▼') : ''}</span>
+                      </button>
+                    ) : c.label}
+                  </th>
+                ))}
               </tr>
             </thead>
             <tbody>
-          {visible.map(inv => {
-            const tone = agingTone(inv, today)
-            const overdueDays = daysBetween(inv.due_date, today)
+          {sorted.map((inv, idx) => {
             const { checks, ready } = readiness(inv)
             const isOpen = openId === inv.id
             const [sBg, sFg] = STATUS_TONE[inv.status]
-            const followUps = emails.filter(e => e.invoice_id === inv.id && e.status === 'sent')
-            const lastFollowUp = followUps[followUps.length - 1]
+            const followUps = sentFollowUps(inv.id)
             const split = splitOf(inv)
             const agentDeal = !isDonDeal(inv)
-            const cols = 6 + (showSplits ? (isOwner ? 3 : 2) : 0)
+            const overdueNow = isOverdue(inv, today)
             return (
               <Fragment key={inv.id}>
-                <tr className={`tr tone-${tone} ${isOpen ? 'open' : ''}`} onClick={() => setOpenId(isOpen ? null : inv.id)} aria-expanded={isOpen}>
+                <tr className={`${isOpen ? 'open' : ''} ${overdueNow ? 'late' : ''}`} onClick={() => setOpenId(isOpen ? null : inv.id)} aria-expanded={isOpen}>
+                  <td className="rn">{idx + 1}</td>
+                  <td className="client">{inv.tenant_name}{isOwner && agentView === 'owner' && <span className="agent-tag">{agentLabel(inv.agent_id)}</span>}</td>
+                  <td>{inv.building_name}{inv.unit_number && inv.unit_number !== 'n/a' ? ` #${inv.unit_number}` : ''}</td>
+                  <td className="num">{usd(inv.amount)}</td>
                   <td>
-                    <strong>{inv.tenant_name}</strong>
-                    {isOwner && agentView === 'owner' && <span className="agent-tag">{agentLabel(inv.agent_id)}</span>}
-                    <div className="muted">{inv.building_name} · #{inv.unit_number}</div>
+                    <span className="badge" style={{ background: sBg, color: sFg }}>{STATUS_LABEL[inv.status]}</span>
+                    {inv.status === 'draft' && <span className={`chip ${ready ? 'chip-ready' : 'chip-todo'}`} style={{ marginLeft: 4 }}>{ready ? 'Ready' : `${checks.filter(c => !c.ok).length} to do`}</span>}
                   </td>
-                  <td>
-                    <strong>{usd(inv.amount)}</strong>
-                    <div><span className="badge" style={{ background: sBg, color: sFg }}>{STATUS_LABEL[inv.status]}</span>
-                      {inv.status === 'draft' && <span className={`chip ${ready ? 'chip-ready' : 'chip-todo'}`} style={{ marginLeft: 4 }}>{ready ? 'Ready' : `${checks.filter(c => !c.ok).length} to do`}</span>}</div>
-                  </td>
-                  <td>{shortDate(inv.lease_start)}</td>
-                  <td className={isOverdue(inv, today) ? 'bad-text' : ''}>
-                    {shortDate(inv.due_date)}
-                    {isOverdue(inv, today) && <div className="muted">{overdueDays}d overdue</div>}
-                  </td>
-                  <td>
-                    <strong>{followUps.length}</strong>
-                    {lastFollowUp && <div className="muted">Last {shortDate(toEasternDate(lastFollowUp.sent_at))}</div>}
-                  </td>
-                  <td>{inv.status === 'paid'
-                    ? <span className="ok-text">Yes · {usdWhole(inv.paid_amount ?? inv.amount)}<div className="muted">{shortDate(toEasternDate(inv.paid_at))}</div></span>
-                    : <span className="muted">No</span>}</td>
+                  <td>{cellDate(inv.lease_start)}</td>
+                  <td className={overdueNow ? 'bad-text' : ''}>{cellDate(inv.due_date)}{overdueNow ? ` · ${daysBetween(inv.due_date, today)}d late` : ''}</td>
+                  <td className="num">{followUps}</td>
+                  <td>{inv.status === 'paid' ? <span className="ok-text">Yes · {cellDate(toEasternDate(inv.paid_at))}</span> : <span className="muted">No</span>}</td>
                   {showSplits && (
                     <td onClick={e => e.stopPropagation()}>
                       {!agentDeal ? <span className="muted">—</span> : isOwner ? (
-                        <select className="split-sel" value={inv.lead_type} aria-label={`Lead type for ${inv.tenant_name}`}
+                        <select className="split-sel" value={inv.lead_type} aria-label={`Split for ${inv.tenant_name}`}
                           onChange={e => patchInvoice(inv.id, { lead_type: e.target.value as Invoice['lead_type'] }, `Split set to ${SPLIT_LABEL[e.target.value as Invoice['lead_type']]}`)}>
-                          <option value="company">{SPLIT_LABEL.company}</option>
-                          <option value="personal">{SPLIT_LABEL.personal}</option>
+                          <option value="company">60/40</option>
+                          <option value="personal">80/20</option>
                         </select>
-                      ) : SPLIT_LABEL[inv.lead_type]}
+                      ) : inv.lead_type === 'personal' ? '80/20' : '60/40'}
                     </td>
                   )}
-                  {showSplits && <td>{agentDeal ? <strong>{usd(split.agent)}</strong> : <span className="muted">—</span>}</td>}
-                  {showSplits && isOwner && <td>{agentDeal ? usd(split.company) : <span className="muted">—</span>}</td>}
+                  {showSplits && <td className="num">{agentDeal ? usd(split.agent) : <span className="muted">—</span>}</td>}
+                  {showSplits && isOwner && <td className="num">{agentDeal ? usd(split.company) : <span className="muted">—</span>}</td>}
                 </tr>
                 {isOpen && (
-                  <tr className="tr-detail"><td colSpan={cols}>
+                  <tr className="xl-detail"><td colSpan={shown.length + 1}>
                   <InvoiceDetail
                     inv={inv}
                     today={today}
@@ -705,16 +687,33 @@ export default function InvoicesPage() {
             )
           })}
             </tbody>
+            <tfoot>
+              <tr>
+                <td className="rn" />
+                <td className="client">Total · {visible.length}</td>
+                <td />
+                <td className="num">{usd(sum(visible))}</td>
+                <td colSpan={5}>{visible.filter(i => i.status === 'paid').length ? <span className="ok-text">{usd(visible.filter(i => i.status === 'paid').reduce((s, i) => s + (i.paid_amount ?? i.amount), 0))} received</span> : null}</td>
+                {showSplits && <td />}
+                {showSplits && <td className="num">{usd(agentRows.reduce((s, i) => s + splitOf(i).agent, 0))}</td>}
+                {showSplits && isOwner && <td className="num">{usd(agentRows.reduce((s, i) => s + splitOf(i).company, 0))}</td>}
+              </tr>
+            </tfoot>
           </table>
           </div>
-          )}
-        </section>
+          )
+        })()}
 
-        <section className="ar-strip">
-          <Strip label="GCI collected" value={usdShort(gciThisMonth)} note={`${collectedThisMonth.length} paid this month`} />
-          <Strip label="Outstanding" value={usdShort(outstanding)} note={`${open.length} invoice${open.length === 1 ? '' : 's'} open`} />
-          <Strip label="Collection rate" value={`${collectionRate}%`} note={`${usdShort(collected)} of ${usdShort(totalBilled)} billed`} />
-        </section>
+        <div className="xl-foot">
+          <span className={`dot ${w9OnFile ? 'ok' : 'bad'}`} />
+          {showSplits && <span>Split: 60/40 company lead · 80/20 personal lead (agent/company).</span>}
+          W-9 (305 International Realty LLC) {w9OnFile ? 'on file, attaches to every invoice.' : 'not on file.'}
+          {w9OnFile && <button className="linkish" onClick={() => openFile(W9_PATH)}>View</button>}
+          <label className="linkish">
+            {busy === 'w9' ? 'Uploading…' : w9OnFile ? 'Replace' : 'Upload W-9'}
+            <input type="file" accept="application/pdf,.pdf" hidden onChange={e => { const f = e.target.files?.[0]; if (f) uploadW9(f); e.target.value = '' }} />
+          </label>
+        </div>
       </main>
 
       {newOpen && (
@@ -870,10 +869,10 @@ function InvoiceDetail(props: {
               <button className="btn btn-dark btn-send" disabled={!ready} onClick={() => props.onPatch(inv.id, { status: 'with_broker', broker_sent_at: new Date().toISOString() }, `Handed to ${BROKER_NAME}`)}>
                 Handed to {BROKER_NAME}
               </button>
-              <button className="linkish" style={{ marginTop: 8 }} disabled={busy === `send-${inv.id}` || !inv.ap_email} onClick={() => setConfirmSend(true)}>
+              <button className="linkish" style={{ marginTop: 10, display: 'block' }} disabled={busy === `send-${inv.id}` || !inv.ap_email} onClick={() => setConfirmSend(true)}>
                 {busy === `send-${inv.id}` ? 'Sending…' : 'Or email the building yourself now'}
               </button>
-              <button className="linkish" style={{ marginTop: 8 }} onClick={() => props.onPatch(inv.id, { status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 }, 'Marked sent')}>Already emailed it yourself? Mark sent</button>
+              <button className="linkish" style={{ marginTop: 8, display: 'block' }} onClick={() => props.onPatch(inv.id, { status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 }, 'Marked sent')}>Already emailed it yourself? Mark sent</button>
             </>
           )}
 
@@ -980,6 +979,36 @@ function Strip({ label, value, note }: { label: string; value: string; note: str
 }
 
 const css = `
+.xl-bar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:10px; }
+.xl-tabs { display:flex; gap:2px; overflow-x:auto; border-bottom:1px solid #D4D4D0; margin-bottom:0; }
+.xl-tabs button { background:#F1F1EF; border:1px solid #D4D4D0; border-bottom:none; border-radius:8px 8px 0 0; padding:7px 12px; font:600 12.5px "Inter",sans-serif; color:${C.muted}; cursor:pointer; white-space:nowrap; }
+.xl-tabs button span { color:${C.faint}; font-weight:500; margin-left:3px; }
+.xl-tabs button.on { background:#fff; color:${C.ink}; position:relative; top:1px; }
+.xl-wrap { overflow:auto; max-height:72vh; background:#fff; border:1px solid #D4D4D0; border-top:none; }
+.xl { width:100%; min-width:980px; border-collapse:separate; border-spacing:0; font:400 13px "Inter",sans-serif; font-variant-numeric:tabular-nums; color:${C.text}; }
+.xl th, .xl td { border-right:1px solid #E2E2DE; border-bottom:1px solid #E2E2DE; padding:7px 10px; white-space:nowrap; text-align:left; }
+.xl thead th { position:sticky; top:0; z-index:2; background:#F3F3F0; font-size:12px; font-weight:700; color:#444; }
+.xl .num { text-align:right; }
+.xl .rn { position:sticky; left:0; z-index:1; width:34px; min-width:34px; text-align:center; background:#F3F3F0; color:${C.faint}; font-size:11.5px; }
+.xl thead .rn { z-index:3; }
+.xl .client { position:sticky; left:34px; z-index:1; background:#fff; font-weight:600; border-right:1px solid #CFCFCA; }
+.xl thead .client, .xl thead th:nth-child(2) { left:34px; z-index:3; }
+.xl tbody tr { cursor:pointer; }
+.xl tbody tr:hover td, .xl tbody tr:hover .client { background:#F4F8FF; }
+.xl tbody tr.open td, .xl tbody tr.open .client { background:#EAF1FE; }
+.xl tbody tr.late td:nth-child(7) { background:${C.redSoft}; }
+.xl tfoot td { position:sticky; bottom:0; background:#F3F3F0; font-weight:700; border-top:2px solid #CFCFCA; }
+.xl tfoot .client { background:#F3F3F0; }
+.xl .sort { background:none; border:none; padding:0; font:inherit; color:inherit; cursor:pointer; display:inline-flex; gap:4px; align-items:center; }
+.xl .arrow { font-size:9px; color:${C.muted}; min-width:8px; }
+.xl .badge, .xl .chip { font-size:10.5px; padding:2px 7px; }
+.xl .split-sel { padding:2px 4px; font-size:11.5px; }
+.xl thead th { white-space:normal; line-height:1.25; vertical-align:bottom; }
+.xl .sort { text-align:left; }
+.xl { min-width:900px; }
+.xl td { padding-top:6px; padding-bottom:6px; }
+.xl-detail > td { padding:0 !important; background:${C.bg}; white-space:normal; }
+.xl-foot { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:12px; font-size:12.5px; color:${C.muted}; }
 .ar-split { display:flex; flex-wrap:wrap; gap:16px; align-items:baseline; background:#fff; border:1px solid ${C.border}; border-radius:12px; padding:10px 14px; margin-bottom:12px; font-size:13px; color:${C.text}; }
 .ar-split strong { font-size:16px; margin-left:4px; }
 .tbl-wrap { overflow-x:auto; background:#fff; border:1px solid ${C.border}; border-radius:14px; }
@@ -1022,7 +1051,7 @@ body { margin:0; }
   .ar .tile { padding:.85rem 1rem; } .ar .tile .val { font-size:22px; }
 }
 
-.ar-main { max-width:1180px; margin:0 auto; padding:20px max(16px, env(safe-area-inset-right,0px)) 40px max(16px, env(safe-area-inset-left,0px)); display:flex; flex-direction:column; gap:14px; }
+.ar-main { max-width:1480px; margin:0 auto; padding:20px max(16px, env(safe-area-inset-right,0px)) 40px max(16px, env(safe-area-inset-left,0px)); display:flex; flex-direction:column; gap:14px; }
 @media (min-width:768px){ .ar-main { padding-left:24px; padding-right:24px; } }
 .ar-head { display:flex; align-items:flex-end; justify-content:space-between; gap:12px; flex-wrap:wrap; }
 .ar-head h1 { font-family:"Archivo",sans-serif; font-size:22px; font-weight:800; letter-spacing:-.01em; margin:0; color:${C.ink}; }
