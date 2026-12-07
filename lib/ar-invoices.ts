@@ -76,8 +76,13 @@ export async function createInvoiceFromLead(admin: SupabaseClient, lead: ClosedL
   ])
 
   const invoiceDate = todayEastern()
-  // Due 30 days after the tenant actually moves in (lease start), not 30 days after we draft the invoice.
-  const dueDate = addDays(lead.lease_start ?? invoiceDate, PAYMENT_TERMS_DAYS)
+  // Due 30 days after the tenant actually moves in — not the lease start (when the lease
+  // begins/was signed, which can be a different day) and not 30 days after we draft the
+  // invoice. Leads don't capture a distinct move-in date yet, so lease_start is the best
+  // signal we have at close time; the agent can correct move_in_date per-invoice afterward
+  // (e.g. when the tenant's real move-in slips past the lease start).
+  const moveIn = lead.lease_start ?? invoiceDate
+  const dueDate = addDays(moveIn, PAYMENT_TERMS_DAYS)
   const agent = await resolveInvoiceAgent(admin, lead.agent_id)
 
   let invoiceNumber = existing?.invoice_number as string | undefined
@@ -124,6 +129,7 @@ export async function createInvoiceFromLead(admin: SupabaseClient, lead: ClosedL
       tenant_name: lead.name ?? 'Tenant',
       unit_number: lead.unit || 'n/a',
       lease_start: lead.lease_start ?? invoiceDate,
+      move_in_date: moveIn,
       lease_term_months: lead.lease_term_months ?? 12,
       amount,
       invoice_date: invoiceDate,

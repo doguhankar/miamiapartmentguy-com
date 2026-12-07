@@ -26,6 +26,7 @@ type Invoice = {
   tenant_name: string
   unit_number: string
   lease_start: string
+  move_in_date: string | null
   lease_term_months: number
   amount: number
   invoice_date: string
@@ -127,10 +128,12 @@ function toEasternDate(ts: string | null) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date(ts))
 }
 
-// Hot-pink "not moved in yet" until the lease-start date arrives, then green "moved in".
-function MoveInPill({ leaseStart, today }: { leaseStart: string | null; today: string }) {
-  if (!leaseStart) return null
-  const movedIn = today >= leaseStart
+// Hot-pink "not moved in yet" until the move-in date arrives, then green "moved in".
+// This is the tenant's actual move-in date — not the lease start (when the lease begins/was
+// signed) and not the tour date. Those three can all be different days.
+function MoveInPill({ moveIn, today }: { moveIn: string | null; today: string }) {
+  if (!moveIn) return null
+  const movedIn = today >= moveIn
   return (
     <span className="movein-pill" style={{ background: movedIn ? C.greenSoft : C.pinkSoft, color: movedIn ? C.green : C.pink }}>
       {movedIn ? 'moved in' : 'not moved in yet'}
@@ -339,7 +342,7 @@ export default function InvoicesPage() {
         case 'building': return `${i.building_name} ${i.unit_number}`.toLowerCase()
         case 'amount': return i.amount
         case 'status': return STATUS_ORDER[i.status]
-        case 'movein': return i.lease_start ?? ''
+        case 'movein': return i.move_in_date ?? i.lease_start ?? ''
         case 'due': return i.due_date
         case 'followups': return emails.filter(e => e.invoice_id === i.id && e.status === 'sent').length
         case 'received': return i.paid_at ?? ''
@@ -656,7 +659,7 @@ export default function InvoicesPage() {
                     <span className="badge" style={{ background: sBg, color: sFg }}>{STATUS_LABEL[inv.status]}</span>
                     {inv.status === 'draft' && <span className={`chip ${ready ? 'chip-ready' : 'chip-todo'}`} style={{ marginLeft: 4 }}>{ready ? 'Ready' : `${checks.filter(c => !c.ok).length} to do`}</span>}
                   </td>
-                  <td>{cellDate(inv.lease_start)}<MoveInPill leaseStart={inv.lease_start} today={today} /></td>
+                  <td>{cellDate(inv.move_in_date)}<MoveInPill moveIn={inv.move_in_date} today={today} /></td>
                   <td className={overdueNow ? 'bad-text' : ''}>{cellDate(inv.due_date)}{overdueNow ? ` · ${daysBetween(inv.due_date, today)}d late` : ''}</td>
                   <td className="num">{followUps}</td>
                   <td>{inv.status === 'paid' ? <span className="ok-text">Yes · {cellDate(toEasternDate(inv.paid_at))}</span> : <span className="muted">No</span>}</td>
@@ -793,6 +796,7 @@ function InvoiceDetail(props: {
   // Every fact on the invoice is editable — small text boxes, save on blur.
   const [tenant, setTenant] = useState(inv.tenant_name)
   const [leaseStart, setLeaseStart] = useState(inv.lease_start)
+  const [moveIn, setMoveIn] = useState(inv.move_in_date)
   const [leaseTerm, setLeaseTerm] = useState(String(inv.lease_term_months))
   const [buildingName, setBuildingName] = useState(inv.building_name)
   const [buildingAddress, setBuildingAddress] = useState(inv.building_address ?? '')
@@ -845,12 +849,25 @@ function InvoiceDetail(props: {
                 onChange={e => setLeaseStart(e.target.value)}
                 onBlur={() => {
                   if (!leaseStart || leaseStart === inv.lease_start) return
-                  const newDue = addDays(leaseStart, 30)
-                  setDueDate(newDue)
-                  props.onPatch(inv.id, { lease_start: leaseStart, due_date: newDue }, 'Lease start saved — due date moved with it')
+                  props.onPatch(inv.id, { lease_start: leaseStart }, 'Lease start saved')
                 }}
               />
-              <MoveInPill leaseStart={leaseStart} today={today} />
+            </dd>
+            <dt>Move-in date</dt><dd>
+              <input
+                className="fact-input"
+                type="date"
+                style={{ width: 150 }}
+                value={moveIn ?? ''}
+                onChange={e => setMoveIn(e.target.value)}
+                onBlur={() => {
+                  if (!moveIn || moveIn === inv.move_in_date) return
+                  const newDue = addDays(moveIn, 30)
+                  setDueDate(newDue)
+                  props.onPatch(inv.id, { move_in_date: moveIn, due_date: newDue }, 'Move-in date saved — due date moved with it')
+                }}
+              />
+              <MoveInPill moveIn={moveIn} today={today} />
             </dd>
             <dt>Lease term</dt><dd>
               <input
