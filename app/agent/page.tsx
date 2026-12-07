@@ -330,6 +330,9 @@ export default function AgentPage() {
 
     // onAuthStateChange fires INITIAL_SESSION first (existing session or null),
     // then SIGNED_IN only for fresh logins — both must run the allowlist check.
+    // Invoice edits sync into leads in the database; pick them up when you come back to this tab.
+    const onVisible = () => { if (document.visibilityState === 'visible' && checkingRef.current) fetchLeads() }
+    document.addEventListener('visibilitychange', onVisible)
     const { data: { subscription } } = sb.auth.onAuthStateChange((event, session) => {
       if ((event === 'SIGNED_IN' || event === 'INITIAL_SESSION') && session?.user) {
         const email = session.user.email ?? ''
@@ -350,7 +353,10 @@ export default function AgentPage() {
       }
     })
 
-    return () => subscription?.unsubscribe()
+    return () => {
+      subscription?.unsubscribe()
+      document.removeEventListener('visibilitychange', onVisible)
+    }
   }, [])
 
   const handleGoogleLogin = async () => {

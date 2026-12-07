@@ -2,15 +2,17 @@
 
 export const dynamic = 'force-dynamic'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
 
 // ── /agent/invoices — Accounts Receivable ─────────────────────────────────────
 // Every agent sees only their own invoices (enforced by Supabase RLS on agent_id).
+// The owner (Don) also sees every agent's invoices and can filter by agent.
+// Flow: Draft → With Jose (broker emails the building) → Sent → Paid.
 // Nothing on this page emails a building yet. The Mon/Fri follow-up sequence is
 // switched on separately once Don approves it.
 
-type Status = 'draft' | 'sent' | 'acknowledged' | 'paid' | 'escalated' | 'void'
+type Status = 'draft' | 'with_broker' | 'sent' | 'acknowledged' | 'paid' | 'escalated' | 'void'
 
 type Invoice = {
   id: number
@@ -34,6 +36,9 @@ type Invoice = {
   sequence_step: number
   sequence_paused: boolean
   sent_at: string | null
+  broker_sent_at: string | null
+  lead_type: 'company' | 'personal'
+  pdf_stale: boolean
   last_email_at: string | null
   acknowledged_at: string | null
   payment_eta: string | null
@@ -48,7 +53,28 @@ type ApContact = { building_id: string; ap_name: string | null; ap_email: string
 type ClosedDeal = { id: number; name: string; building_name: string | null; unit: string | null; commission_actual: number | null; closed_at: string | null }
 
 type AuthStatus = 'loading' | 'idle' | 'denied' | 'approved'
-type Filter = 'all' | 'draft' | 'open' | 'overdue' | 'paid'
+type Filter = 'all' | 'needs' | 'ready' | 'jose' | 'open' | 'overdue' | 'paid'
+type AgentView = 'mine' | 'seb' | 'owner'
+type SortKey = 'client' | 'building' | 'amount' | 'status' | 'movein' | 'due' | 'followups' | 'received' | 'agentcut' | 'companycut'
+const STATUS_ORDER: Record<Status, number> = { draft: 0, with_broker: 1, sent: 2, acknowledged: 3, escalated: 4, paid: 5, void: 6 }
+
+// Agent split on agent-closed deals. Don's own deals aren't split.
+const AGENT_PCT = { company: 0.6, personal: 0.8 } as const
+const SPLIT_LABEL = { company: 'Company 60/40', personal: 'Personal 80/20' } as const
+
+const OWNER_EMAIL = 'doguhankar1@gmail.com'
+const BROKER_NAME = 'Jose'
+const AGENT_LABEL: Record<string, string> = {
+  'doguhankar1@gmail.com': 'Don',
+  'seb@miamiapartmentguy.com': 'Seb',
+}
+const agentLabel = (email: string) => AGENT_LABEL[email.toLowerCase()] ?? email.split('@')[0]
+const isDonDeal = (inv: { agent_id: string }) => inv.agent_id.toLowerCase() === OWNER_EMAIL
+function splitOf(inv: { agent_id: string; amount: number; lead_type: 'company' | 'personal' }) {
+  if (isDonDeal(inv)) return { agent: inv.amount, company: 0 }
+  const agent = Math.round(inv.amount * AGENT_PCT[inv.lead_type ?? 'company'] * 100) / 100
+  return { agent, company: Math.round((inv.amount - agent) * 100) / 100 }
+}
 
 const BUCKET = 'invoices'
 const W9_PATH = '_shared/w9.pdf'
@@ -90,6 +116,11 @@ function shortDate(iso: string | null) {
   const d = new Date(Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10)))
   return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
 }
+// Spreadsheet cells: 12/08/26
+function cellDate(iso: string | null) {
+  if (!iso) return '—'
+  return `${iso.slice(5, 7)}/${iso.slice(8, 10)}/${iso.slice(2, 4)}`
+}
 function toEasternDate(ts: string | null) {
   if (!ts) return null
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date(ts))
@@ -114,6 +145,7 @@ function agingTone(inv: Invoice, today: string): 'green' | 'amber' | 'red' | 'gr
 
 const STATUS_LABEL: Record<Status, string> = {
   draft: 'Draft',
+  with_broker: `With ${BROKER_NAME}`,
   sent: 'Sent',
   acknowledged: 'Acknowledged',
   paid: 'Paid',
@@ -122,6 +154,7 @@ const STATUS_LABEL: Record<Status, string> = {
 }
 const STATUS_TONE: Record<Status, [string, string]> = {
   draft: ['#F1F1EF', C.muted],
+  with_broker: [C.pinkSoft, C.pink],
   sent: [C.indigoSoft, C.indigo],
   acknowledged: [C.amberSoft, C.amber],
   paid: [C.greenSoft, C.green],
@@ -144,6 +177,9 @@ export default function InvoicesPage() {
   const [apContacts, setApContacts] = useState<Record<string, ApContact>>({})
   const [w9OnFile, setW9OnFile] = useState(false)
   const [filter, setFilter] = useState<Filter>('all')
+  const [agentView, setAgentView] = useState<AgentView>('owner')
+  const [sortKey, setSortKey] = useState<SortKey>('due')
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
   const [query, setQuery] = useState('')
   const [openId, setOpenId] = useState<number | null>(null)
   const [toast, setToast] = useState<string | null>(null)
@@ -207,12 +243,25 @@ export default function InvoicesPage() {
         setAuthStatus('idle')
       }
     })
-    return () => subscription?.unsubscribe()
+    // CRM edits sync into invoices in the database; pick them up when you come back to this tab.
+    const onFocus = () => { if (document.visibilityState === 'visible') load() }
+    document.addEventListener('visibilitychange', onFocus)
+    window.addEventListener('focus', onFocus)
+    return () => {
+      subscription?.unsubscribe()
+      document.removeEventListener('visibilitychange', onFocus)
+      window.removeEventListener('focus', onFocus)
+    }
   }, [load])
 
   // ── derived ────────────────────────────────────────────────────────────────
-  const live = invoices.filter(i => i.status !== 'void')
-  const billed = live.filter(i => i.status !== 'draft')
+  const isOwner = user?.email === OWNER_EMAIL
+  const scoped = useMemo(() => invoices.filter(i => {
+    if (!isOwner || agentView === 'owner') return true
+    return agentView === 'mine' ? isDonDeal(i) : !isDonDeal(i)
+  }), [invoices, isOwner, agentView])
+  const live = scoped.filter(i => i.status !== 'void')
+  const billed = live.filter(i => i.status !== 'draft' && i.status !== 'with_broker')
   const paid = live.filter(i => i.status === 'paid')
   const open = live.filter(i => i.status === 'sent' || i.status === 'acknowledged' || i.status === 'escalated')
   const overdue = open.filter(i => isOverdue(i, today))
@@ -220,36 +269,84 @@ export default function InvoicesPage() {
   const collected = paid.reduce((s, i) => s + (i.paid_amount ?? i.amount), 0)
   const outstanding = open.reduce((s, i) => s + i.amount, 0)
   const drafts = live.filter(i => i.status === 'draft')
+  const withJose = live.filter(i => i.status === 'with_broker')
   const monthKey = today.slice(0, 7)
   const collectedThisMonth = paid.filter(i => (toEasternDate(i.paid_at) ?? '').startsWith(monthKey))
   const gciThisMonth = collectedThisMonth.reduce((s, i) => s + (i.paid_amount ?? i.amount), 0)
   const collectionRate = totalBilled > 0 ? Math.round((collected / totalBilled) * 100) : 0
 
+  const readyIds = useMemo(() => {
+    const ids = new Set<number>()
+    for (const inv of scoped) {
+      const atts = attachments.filter(a => a.invoice_id === inv.id)
+      const ok = !!inv.ap_email && atts.some(a => a.kind === 'invoice_pdf') && !inv.pdf_stale && w9OnFile
+        && (!inv.broker_reg_required || atts.some(a => a.kind === 'broker_reg'))
+      if (ok) ids.add(inv.id)
+    }
+    return ids
+  }, [scoped, attachments, w9OnFile])
+  const showSplits = isOwner ? agentView !== 'mine' : live.some(i => !isDonDeal(i))
+  const needsInfo = drafts.filter(i => !readyIds.has(i.id))
+  const readyForJose = drafts.filter(i => readyIds.has(i.id))
+  const sum = (list: Invoice[]) => list.reduce((s, i) => s + i.amount, 0)
+  const pipeline: { key: Filter; label: string; list: Invoice[]; color: string }[] = [
+    { key: 'needs', label: 'Needs info', list: needsInfo, color: C.red },
+    { key: 'ready', label: `Ready for ${BROKER_NAME}`, list: readyForJose, color: C.green },
+    { key: 'jose', label: `With ${BROKER_NAME}`, list: withJose, color: C.pink },
+    { key: 'open', label: 'At building', list: open, color: C.indigo },
+    { key: 'paid', label: 'Paid', list: paid, color: C.green },
+  ]
+
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase()
-    return invoices
+    return scoped
       .filter(i => {
-        if (filter === 'draft') return i.status === 'draft'
+        if (filter === 'needs') return i.status === 'draft' && !readyIds.has(i.id)
+        if (filter === 'ready') return i.status === 'draft' && readyIds.has(i.id)
+        if (filter === 'jose') return i.status === 'with_broker'
         if (filter === 'open') return i.status === 'sent' || i.status === 'acknowledged' || i.status === 'escalated'
         if (filter === 'overdue') return isOverdue(i, today)
         if (filter === 'paid') return i.status === 'paid'
         return i.status !== 'void'
       })
-      .filter(i => !q || [i.invoice_number, i.tenant_name, i.building_name, i.unit_number].some(v => v?.toLowerCase().includes(q)))
+      .filter(i => !q || [i.invoice_number, i.tenant_name, i.building_name, i.unit_number, agentLabel(i.agent_id)].some(v => v?.toLowerCase().includes(q)))
       .sort((a, b) => {
         // unpaid first, oldest first within unpaid; paid at the bottom newest first
-        const rank = (i: Invoice) => (i.status === 'paid' ? 2 : i.status === 'draft' ? 0 : 1)
+        const rank = (i: Invoice) => (i.status === 'paid' ? 2 : i.status === 'draft' || i.status === 'with_broker' ? 0 : 1)
         if (rank(a) !== rank(b)) return rank(a) - rank(b)
         if (a.status === 'paid') return (b.paid_at ?? '').localeCompare(a.paid_at ?? '')
         return a.invoice_date.localeCompare(b.invoice_date)
       })
-  }, [invoices, filter, query, today])
+  }, [scoped, filter, query, today, readyIds])
+
+  const sentFollowUps = (id: number) => emails.filter(e => e.invoice_id === id && e.status === 'sent').length
+  const sorted = useMemo(() => {
+    const val = (i: Invoice): string | number => {
+      switch (sortKey) {
+        case 'client': return i.tenant_name.toLowerCase()
+        case 'building': return `${i.building_name} ${i.unit_number}`.toLowerCase()
+        case 'amount': return i.amount
+        case 'status': return STATUS_ORDER[i.status]
+        case 'movein': return i.lease_start ?? ''
+        case 'due': return i.due_date
+        case 'followups': return emails.filter(e => e.invoice_id === i.id && e.status === 'sent').length
+        case 'received': return i.paid_at ?? ''
+        case 'agentcut': return isDonDeal(i) ? -1 : splitOf(i).agent
+        case 'companycut': return isDonDeal(i) ? -1 : splitOf(i).company
+      }
+    }
+    const dir = sortDir === 'asc' ? 1 : -1
+    return [...visible].sort((a, b) => {
+      const x = val(a), y = val(b)
+      return (x < y ? -1 : x > y ? 1 : a.id - b.id) * dir
+    })
+  }, [visible, sortKey, sortDir, emails])
 
   const readiness = (inv: Invoice) => {
     const atts = attachments.filter(a => a.invoice_id === inv.id)
     const checks = [
       { label: 'AP email', ok: !!inv.ap_email },
-      { label: 'Invoice PDF', ok: atts.some(a => a.kind === 'invoice_pdf') },
+      { label: inv.pdf_stale ? 'Invoice PDF (out of date, regenerate)' : 'Invoice PDF', ok: atts.some(a => a.kind === 'invoice_pdf') && !inv.pdf_stale },
       { label: 'W-9', ok: w9OnFile },
       { label: 'Broker registration', ok: !inv.broker_reg_required || atts.some(a => a.kind === 'broker_reg'), na: !inv.broker_reg_required },
     ]
@@ -464,95 +561,109 @@ export default function InvoicesPage() {
         <div className="ar-head">
           <div>
             <h1>Invoices <span>· {live.length}</span></h1>
-            <p>Every invoice you send, tracked until it's paid.</p>
+            <p>{!isOwner ? 'Your deals and your cut, from draft to paid.' : agentView === 'owner' ? `Everyone's invoices with each agent's split.` : agentView === 'seb' ? "Seb's deals and his cut." : 'Your deals.'}</p>
           </div>
           <button className="btn btn-pink" onClick={openNew}>+ New invoice</button>
         </div>
 
-        <div className="ar-banner">
-          <strong>Follow-ups are off.</strong> Nothing on this page emails a building yet. Get each invoice ready here. The Monday/Friday 9am follow-ups turn on once you approve them.
-        </div>
-
-        <section className="ar-tiles">
-          <Tile label="Billed" value={usdWhole(totalBilled)} sub={`${billed.length} invoice${billed.length === 1 ? '' : 's'} sent`} />
-          <Tile label="Collected" value={usdWhole(collected)} sub={`${paid.length} paid`} color={C.green} bar={totalBilled ? collected / totalBilled : 0} />
-          <Tile label="Outstanding" value={usdWhole(outstanding)} sub={`${open.length} open`} color={outstanding ? C.amber : C.ink} />
-          <Tile label="Overdue" value={String(overdue.length)} sub={overdue.length ? usdWhole(overdue.reduce((s, i) => s + i.amount, 0)) + ' past due' : 'None past due'} color={overdue.length ? C.red : C.ink} />
-        </section>
-
-        <section className="ar-w9">
-          <div>
-            <span className={`dot ${w9OnFile ? 'ok' : 'bad'}`} />
-            <strong>W-9 (305 International Realty LLC)</strong>
-            <span className="muted">{w9OnFile ? ' On file. Attaches to every invoice.' : ' Not on file. Upload it once and it goes out with every invoice.'}</span>
-          </div>
-          <div className="row-gap">
-            {w9OnFile && <button className="btn btn-ghost" onClick={() => openFile(W9_PATH)}>View</button>}
-            <label className="btn btn-ghost">
-              {busy === 'w9' ? 'Uploading…' : w9OnFile ? 'Replace' : 'Upload W-9'}
-              <input type="file" accept="application/pdf,.pdf" hidden onChange={e => { const f = e.target.files?.[0]; if (f) uploadW9(f); e.target.value = '' }} />
-            </label>
-          </div>
-        </section>
-
-        <div className="ar-filters">
-          <input className="ar-search" placeholder="Search tenant, building, invoice #…" value={query} onChange={e => setQuery(e.target.value)} />
-          <div className="seg">
-            {(['all', 'draft', 'open', 'overdue', 'paid'] as Filter[]).map(f => {
-              const count = f === 'draft' ? drafts.length : f === 'open' ? open.length : f === 'overdue' ? overdue.length : f === 'paid' ? paid.length : live.length
-              return (
-                <button key={f} className={filter === f ? 'on' : ''} onClick={() => setFilter(f)}>
-                  {f[0].toUpperCase() + f.slice(1)} <span>{count}</span>
-                </button>
-              )
-            })}
-          </div>
-        </div>
-
-        <section className="ar-list">
-          {visible.length === 0 && (
-            <div className="ar-empty">
-              {invoices.length === 0
-                ? <>No invoices yet. Close a deal in your pipeline and its invoice shows up here as a draft, or tap <strong>+ New invoice</strong> to make one from a deal you already closed.</>
-                : 'Nothing matches this filter.'}
+        <div className="xl-bar">
+          {isOwner && (
+            <div className="seg" role="group" aria-label="View">
+              {([['mine', 'My invoices'], ['seb', "Seb's"], ['owner', 'Owner · splits']] as [AgentView, string][]).map(([k, label]) => (
+                <button key={k} className={agentView === k ? 'on' : ''} onClick={() => setAgentView(k)}>{label}</button>
+              ))}
             </div>
           )}
-          {visible.map(inv => {
-            const tone = agingTone(inv, today)
-            const age = ageOf(inv, today)
-            const overdueDays = daysBetween(inv.due_date, today)
+          <input className="ar-search" placeholder="Search client, building, invoice #…" value={query} onChange={e => setQuery(e.target.value)} />
+        </div>
+
+        <div className="xl-tabs" role="tablist" aria-label="Status">
+          {([{ key: 'all', label: 'All', list: live }, ...pipeline, { key: 'overdue', label: 'Overdue', list: overdue }] as { key: Filter; label: string; list: Invoice[] }[]).map(t => (
+            <button key={t.key} role="tab" aria-selected={filter === t.key} className={filter === t.key ? 'on' : ''} onClick={() => setFilter(t.key)}>
+              {t.label} <span>{t.list.length}</span>
+            </button>
+          ))}
+        </div>
+
+        {visible.length === 0 ? (
+          <div className="ar-empty">
+            {invoices.length === 0
+              ? <>No invoices yet. Close a deal in your pipeline and its invoice shows up here as a draft, or tap <strong>+ New invoice</strong> to make one from a deal you already closed.</>
+              : 'Nothing matches this filter.'}
+          </div>
+        ) : (() => {
+          const columns: { key: SortKey | null; label: string; num?: boolean; show: boolean }[] = [
+            { key: 'client', label: 'Client name', show: true },
+            { key: 'building', label: 'Building', show: true },
+            { key: 'amount', label: 'Invoice', num: true, show: true },
+            { key: 'status', label: 'Status', show: true },
+            { key: 'movein', label: 'Move in date', show: true },
+            { key: 'due', label: 'Invoice due date', show: true },
+            { key: 'followups', label: 'Follow up emails', num: true, show: true },
+            { key: 'received', label: 'Received?', show: true },
+            { key: null, label: 'Split', show: showSplits },
+            { key: 'agentcut', label: isOwner ? "Seb's cut" : 'Your cut', num: true, show: showSplits },
+            { key: 'companycut', label: 'Company cut', num: true, show: showSplits && isOwner },
+          ]
+          const shown = columns.filter(c => c.show)
+          const agentRows = visible.filter(i => !isDonDeal(i))
+          return (
+          <div className="xl-wrap">
+          <table className="xl">
+            <thead>
+              <tr>
+                <th className="rn" aria-label="Row" />
+                {shown.map(c => (
+                  <th key={c.label} className={c.num ? 'num' : ''} aria-sort={c.key && sortKey === c.key ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}>
+                    {c.key ? (
+                      <button className="sort" onClick={() => { if (sortKey === c.key) setSortDir(d => d === 'asc' ? 'desc' : 'asc'); else { setSortKey(c.key!); setSortDir('asc') } }}>
+                        {c.label}<span className="arrow">{sortKey === c.key ? (sortDir === 'asc' ? '▲' : '▼') : ''}</span>
+                      </button>
+                    ) : c.label}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+          {sorted.map((inv, idx) => {
             const { checks, ready } = readiness(inv)
             const isOpen = openId === inv.id
             const [sBg, sFg] = STATUS_TONE[inv.status]
-            const [aBg, aFg] = TONE[tone]
-            const ageLabel =
-              inv.status === 'paid' ? `Paid ${shortDate(toEasternDate(inv.paid_at))}`
-              : isOverdue(inv, today) ? `${overdueDays}d overdue`
-              : inv.status === 'draft' ? 'Not sent'
-              : `${age} day${age === 1 ? '' : 's'}`
+            const followUps = sentFollowUps(inv.id)
+            const split = splitOf(inv)
+            const agentDeal = !isDonDeal(inv)
+            const overdueNow = isOverdue(inv, today)
             return (
-              <article key={inv.id} className={`inv tone-${tone} ${isOpen ? 'open' : ''}`}>
-                <button className="inv-row" onClick={() => setOpenId(isOpen ? null : inv.id)} aria-expanded={isOpen}>
-                  <div className="c-num">
-                    <span className="mono">{inv.invoice_number}</span>
-                    <span className="badge" style={{ background: sBg, color: sFg }}>{STATUS_LABEL[inv.status]}{inv.sequence_paused && inv.status !== 'paid' ? ' · paused' : ''}</span>
-                  </div>
-                  <div className="c-who">
-                    <strong>{inv.tenant_name}</strong>
-                    <span>{inv.building_name} · Unit {inv.unit_number}</span>
-                  </div>
-                  <div className="c-amt">{usd(inv.amount)}</div>
-                  <div className="c-dates">
-                    <span>Due {shortDate(inv.due_date)}</span>
-                    <span className="muted">{inv.sent_at ? `Sent ${shortDate(toEasternDate(inv.sent_at))}` : `Made ${shortDate(inv.invoice_date)}`}</span>
-                  </div>
-                  <div className="c-age">
-                    <span className="chip" style={{ background: aBg, color: aFg }}>{ageLabel}</span>
-                    {inv.status === 'draft' && <span className={`chip ${ready ? 'chip-ready' : 'chip-todo'}`}>{ready ? 'Ready' : `${checks.filter(c => !c.ok).length} to do`}</span>}
-                  </div>
-                </button>
-
+              <Fragment key={inv.id}>
+                <tr className={`${isOpen ? 'open' : ''} ${overdueNow ? 'late' : ''}`} onClick={() => setOpenId(isOpen ? null : inv.id)} aria-expanded={isOpen}>
+                  <td className="rn">{idx + 1}</td>
+                  <td className="client">{inv.tenant_name}{isOwner && agentView === 'owner' && <span className="agent-tag">{agentLabel(inv.agent_id)}</span>}</td>
+                  <td>{inv.building_name}{inv.unit_number && inv.unit_number !== 'n/a' ? ` #${inv.unit_number}` : ''}</td>
+                  <td className="num">{usd(inv.amount)}</td>
+                  <td>
+                    <span className="badge" style={{ background: sBg, color: sFg }}>{STATUS_LABEL[inv.status]}</span>
+                    {inv.status === 'draft' && <span className={`chip ${ready ? 'chip-ready' : 'chip-todo'}`} style={{ marginLeft: 4 }}>{ready ? 'Ready' : `${checks.filter(c => !c.ok).length} to do`}</span>}
+                  </td>
+                  <td>{cellDate(inv.lease_start)}</td>
+                  <td className={overdueNow ? 'bad-text' : ''}>{cellDate(inv.due_date)}{overdueNow ? ` · ${daysBetween(inv.due_date, today)}d late` : ''}</td>
+                  <td className="num">{followUps}</td>
+                  <td>{inv.status === 'paid' ? <span className="ok-text">Yes · {cellDate(toEasternDate(inv.paid_at))}</span> : <span className="muted">No</span>}</td>
+                  {showSplits && (
+                    <td onClick={e => e.stopPropagation()}>
+                      {!agentDeal ? <span className="muted">—</span> : isOwner ? (
+                        <select className="split-sel" value={inv.lead_type} aria-label={`Split for ${inv.tenant_name}`}
+                          onChange={e => patchInvoice(inv.id, { lead_type: e.target.value as Invoice['lead_type'] }, `Split set to ${SPLIT_LABEL[e.target.value as Invoice['lead_type']]}`)}>
+                          <option value="company">60/40</option>
+                          <option value="personal">80/20</option>
+                        </select>
+                      ) : inv.lead_type === 'personal' ? '80/20' : '60/40'}
+                    </td>
+                  )}
+                  {showSplits && <td className="num">{agentDeal ? usd(split.agent) : <span className="muted">—</span>}</td>}
+                  {showSplits && isOwner && <td className="num">{agentDeal ? usd(split.company) : <span className="muted">—</span>}</td>}
+                </tr>
                 {isOpen && (
+                  <tr className="xl-detail"><td colSpan={shown.length + 1}>
                   <InvoiceDetail
                     inv={inv}
                     today={today}
@@ -570,17 +681,39 @@ export default function InvoicesPage() {
                     onRegen={regenPdf}
                     onSend={sendInvoice}
                   />
+                  </td></tr>
                 )}
-              </article>
+              </Fragment>
             )
           })}
-        </section>
+            </tbody>
+            <tfoot>
+              <tr>
+                <td className="rn" />
+                <td className="client">Total · {visible.length}</td>
+                <td />
+                <td className="num">{usd(sum(visible))}</td>
+                <td colSpan={5}>{visible.filter(i => i.status === 'paid').length ? <span className="ok-text">{usd(visible.filter(i => i.status === 'paid').reduce((s, i) => s + (i.paid_amount ?? i.amount), 0))} received</span> : null}</td>
+                {showSplits && <td />}
+                {showSplits && <td className="num">{usd(agentRows.reduce((s, i) => s + splitOf(i).agent, 0))}</td>}
+                {showSplits && isOwner && <td className="num">{usd(agentRows.reduce((s, i) => s + splitOf(i).company, 0))}</td>}
+              </tr>
+            </tfoot>
+          </table>
+          </div>
+          )
+        })()}
 
-        <section className="ar-strip">
-          <Strip label="GCI collected" value={usdShort(gciThisMonth)} note={`${collectedThisMonth.length} paid this month`} />
-          <Strip label="Outstanding" value={usdShort(outstanding)} note={`${open.length} invoice${open.length === 1 ? '' : 's'} open`} />
-          <Strip label="Collection rate" value={`${collectionRate}%`} note={`${usdShort(collected)} of ${usdShort(totalBilled)} billed`} />
-        </section>
+        <div className="xl-foot">
+          <span className={`dot ${w9OnFile ? 'ok' : 'bad'}`} />
+          {showSplits && <span>Split: 60/40 company lead · 80/20 personal lead (agent/company).</span>}
+          W-9 (305 International Realty LLC) {w9OnFile ? 'on file, attaches to every invoice.' : 'not on file.'}
+          {w9OnFile && <button className="linkish" onClick={() => openFile(W9_PATH)}>View</button>}
+          <label className="linkish">
+            {busy === 'w9' ? 'Uploading…' : w9OnFile ? 'Replace' : 'Upload W-9'}
+            <input type="file" accept="application/pdf,.pdf" hidden onChange={e => { const f = e.target.files?.[0]; if (f) uploadW9(f); e.target.value = '' }} />
+          </label>
+        </div>
       </main>
 
       {newOpen && (
@@ -665,7 +798,8 @@ function InvoiceDetail(props: {
             <dt>Due</dt><dd>{shortDate(inv.due_date)}</dd>
           </dl>
           {pdf && <button className="btn btn-ghost" onClick={() => props.onOpenFile(pdf.storage_path)}>View invoice PDF</button>}
-          {pdf && <button className="btn btn-ghost" onClick={() => props.onRegen(inv)}>Regenerate PDF</button>}
+          {pdf && inv.pdf_stale && <p className="hint bad-text">Deal details changed since this PDF was made. Regenerate before it goes to {BROKER_NAME}.</p>}
+          {pdf && <button className={`btn ${inv.pdf_stale ? 'btn-dark' : 'btn-ghost'}`} onClick={() => props.onRegen(inv)}>Regenerate PDF</button>}
         </div>
 
         {/* Send checklist */}
@@ -731,11 +865,24 @@ function InvoiceDetail(props: {
           <h3>Status</h3>
           {inv.status === 'draft' && (
             <>
-              <p className="hint">Emails the AP contact with the invoice, W-9, and broker registration attached.</p>
-              <button className="btn btn-dark btn-send" disabled={busy === `send-${inv.id}` || !inv.ap_email} onClick={() => setConfirmSend(true)}>
-                {busy === `send-${inv.id}` ? 'Sending…' : 'Send Invoice Now'}
+              <p className="hint">{ready ? `Everything's here. Hand it to ${BROKER_NAME} to email the building.` : `Finish the checklist so ${BROKER_NAME} has the AP email, PDF, W-9, and any broker registration.`}</p>
+              <button className="btn btn-dark btn-send" disabled={!ready} onClick={() => props.onPatch(inv.id, { status: 'with_broker', broker_sent_at: new Date().toISOString() }, `Handed to ${BROKER_NAME}`)}>
+                Handed to {BROKER_NAME}
               </button>
-              <button className="linkish" style={{ marginTop: 8 }} onClick={() => props.onPatch(inv.id, { status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 }, 'Marked sent')}>Already emailed it yourself? Mark sent</button>
+              <button className="linkish" style={{ marginTop: 10, display: 'block' }} disabled={busy === `send-${inv.id}` || !inv.ap_email} onClick={() => setConfirmSend(true)}>
+                {busy === `send-${inv.id}` ? 'Sending…' : 'Or email the building yourself now'}
+              </button>
+              <button className="linkish" style={{ marginTop: 8, display: 'block' }} onClick={() => props.onPatch(inv.id, { status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 }, 'Marked sent')}>Already emailed it yourself? Mark sent</button>
+            </>
+          )}
+
+          {inv.status === 'with_broker' && (
+            <>
+              <p className="hint">With {BROKER_NAME} since {shortDate(toEasternDate(inv.broker_sent_at))}. Bill to {inv.ap_email ?? 'no AP email'}{inv.ap_cc_emails?.length ? `, cc ${inv.ap_cc_emails.join(', ')}` : ''}.</p>
+              <button className="btn btn-dark btn-send" onClick={() => props.onPatch(inv.id, { status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 }, `Marked sent by ${BROKER_NAME}`)}>
+                {BROKER_NAME} sent it to the building
+              </button>
+              <button className="linkish" style={{ marginTop: 8 }} onClick={() => props.onPatch(inv.id, { status: 'draft', broker_sent_at: null }, 'Moved back to draft')}>Move back to draft</button>
             </>
           )}
 
@@ -832,6 +979,57 @@ function Strip({ label, value, note }: { label: string; value: string; note: str
 }
 
 const css = `
+.xl-bar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:10px; }
+.xl-tabs { display:flex; gap:2px; overflow-x:auto; border-bottom:1px solid #D4D4D0; margin-bottom:0; }
+.xl-tabs button { background:#F1F1EF; border:1px solid #D4D4D0; border-bottom:none; border-radius:8px 8px 0 0; padding:7px 12px; font:600 12.5px "Inter",sans-serif; color:${C.muted}; cursor:pointer; white-space:nowrap; }
+.xl-tabs button span { color:${C.faint}; font-weight:500; margin-left:3px; }
+.xl-tabs button.on { background:#fff; color:${C.ink}; position:relative; top:1px; }
+.xl-wrap { overflow:auto; max-height:72vh; background:#fff; border:1px solid #D4D4D0; border-top:none; }
+.xl { width:100%; min-width:980px; border-collapse:separate; border-spacing:0; font:400 13px "Inter",sans-serif; font-variant-numeric:tabular-nums; color:${C.text}; }
+.xl th, .xl td { border-right:1px solid #E2E2DE; border-bottom:1px solid #E2E2DE; padding:7px 10px; white-space:nowrap; text-align:left; }
+.xl thead th { position:sticky; top:0; z-index:2; background:#F3F3F0; font-size:12px; font-weight:700; color:#444; }
+.xl .num { text-align:right; }
+.xl .rn { position:sticky; left:0; z-index:1; width:34px; min-width:34px; text-align:center; background:#F3F3F0; color:${C.faint}; font-size:11.5px; }
+.xl thead .rn { z-index:3; }
+.xl .client { position:sticky; left:34px; z-index:1; background:#fff; font-weight:600; border-right:1px solid #CFCFCA; }
+.xl thead .client, .xl thead th:nth-child(2) { left:34px; z-index:3; }
+.xl tbody tr { cursor:pointer; }
+.xl tbody tr:hover td, .xl tbody tr:hover .client { background:#F4F8FF; }
+.xl tbody tr.open td, .xl tbody tr.open .client { background:#EAF1FE; }
+.xl tbody tr.late td:nth-child(7) { background:${C.redSoft}; }
+.xl tfoot td { position:sticky; bottom:0; background:#F3F3F0; font-weight:700; border-top:2px solid #CFCFCA; }
+.xl tfoot .client { background:#F3F3F0; }
+.xl .sort { background:none; border:none; padding:0; font:inherit; color:inherit; cursor:pointer; display:inline-flex; gap:4px; align-items:center; }
+.xl .arrow { font-size:9px; color:${C.muted}; min-width:8px; }
+.xl .badge, .xl .chip { font-size:10.5px; padding:2px 7px; }
+.xl .split-sel { padding:2px 4px; font-size:11.5px; }
+.xl thead th { white-space:normal; line-height:1.25; vertical-align:bottom; }
+.xl .sort { text-align:left; }
+.xl { min-width:900px; }
+.xl td { padding-top:6px; padding-bottom:6px; }
+.xl-detail > td { padding:0 !important; background:${C.bg}; white-space:normal; }
+.xl-foot { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:12px; font-size:12.5px; color:${C.muted}; }
+.ar-split { display:flex; flex-wrap:wrap; gap:16px; align-items:baseline; background:#fff; border:1px solid ${C.border}; border-radius:12px; padding:10px 14px; margin-bottom:12px; font-size:13px; color:${C.text}; }
+.ar-split strong { font-size:16px; margin-left:4px; }
+.tbl-wrap { overflow-x:auto; background:#fff; border:1px solid ${C.border}; border-radius:14px; }
+.tbl { width:100%; min-width:760px; border-collapse:collapse; font-size:13px; }
+.tbl th { text-align:left; font-weight:700; font-size:11.5px; color:${C.muted}; padding:10px 12px; border-bottom:1px solid ${C.border}; white-space:nowrap; background:#FAFAF8; }
+.tbl td { padding:10px 12px; border-bottom:1px solid ${C.border}; vertical-align:top; color:${C.text}; }
+.tbl th + th, .tbl td + td { border-left:1px solid ${C.border}; }
+.tbl .tr { cursor:pointer; } .tbl .tr:hover { background:#FAFAF8; } .tbl .tr.open { background:#F7F7F5; }
+.tbl .tr.tone-red td:first-child { box-shadow:inset 3px 0 0 ${C.red}; }
+.tbl .muted { font-size:11.5px; }
+.tbl .tr-detail > td { padding:0; background:${C.bg}; }
+.ok-text { color:${C.green}; font-weight:600; }
+.split-sel { font:600 12px "Inter",sans-serif; border:1px solid ${C.border}; border-radius:8px; padding:4px 6px; background:#fff; color:${C.text}; }
+.ar-pipe { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; margin-bottom:12px; }
+@media (max-width:860px){ .ar-pipe { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+.pipe { display:flex; flex-direction:column; gap:2px; text-align:left; background:#fff; border:1px solid ${C.border}; border-radius:12px; padding:10px 12px; cursor:pointer; font:500 12px "Inter",sans-serif; color:${C.muted}; }
+.pipe strong { font-size:20px; color:${C.ink}; }
+.pipe.on { border-color:${C.ink}; box-shadow:0 0 0 1px ${C.ink}; }
+.pipe-label { display:flex; align-items:center; gap:6px; font-weight:600; }
+.pipe .dot { width:7px; height:7px; border-radius:50%; display:inline-block; }
+.agent-tag { margin-left:6px; padding:1px 7px; border-radius:999px; background:#F1F1EF; color:${C.muted}; font-size:10.5px; font-weight:700; vertical-align:2px; }
 .ar { background:${C.bg}; color:${C.text}; font-family:"Inter",sans-serif; min-height:100vh; }
 .ar *, .ar *::before, .ar *::after { box-sizing:border-box; }
 body { margin:0; }
@@ -853,7 +1051,7 @@ body { margin:0; }
   .ar .tile { padding:.85rem 1rem; } .ar .tile .val { font-size:22px; }
 }
 
-.ar-main { max-width:1180px; margin:0 auto; padding:20px max(16px, env(safe-area-inset-right,0px)) 40px max(16px, env(safe-area-inset-left,0px)); display:flex; flex-direction:column; gap:14px; }
+.ar-main { max-width:1480px; margin:0 auto; padding:20px max(16px, env(safe-area-inset-right,0px)) 40px max(16px, env(safe-area-inset-left,0px)); display:flex; flex-direction:column; gap:14px; }
 @media (min-width:768px){ .ar-main { padding-left:24px; padding-right:24px; } }
 .ar-head { display:flex; align-items:flex-end; justify-content:space-between; gap:12px; flex-wrap:wrap; }
 .ar-head h1 { font-family:"Archivo",sans-serif; font-size:22px; font-weight:800; letter-spacing:-.01em; margin:0; color:${C.ink}; }
