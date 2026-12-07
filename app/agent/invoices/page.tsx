@@ -4,6 +4,7 @@ export const dynamic = 'force-dynamic'
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
+import { addDays } from '@/lib/ar-invoices'
 
 // ── /agent/invoices — Accounts Receivable ─────────────────────────────────────
 // Every agent sees only their own invoices (enforced by Supabase RLS on agent_id).
@@ -789,6 +790,16 @@ function InvoiceDetail(props: {
   const [unit, setUnit] = useState(inv.unit_number === 'n/a' ? '' : inv.unit_number)
   const [confirmSend, setConfirmSend] = useState(false)
 
+  // Every fact on the invoice is editable — small text boxes, save on blur.
+  const [tenant, setTenant] = useState(inv.tenant_name)
+  const [leaseStart, setLeaseStart] = useState(inv.lease_start)
+  const [leaseTerm, setLeaseTerm] = useState(String(inv.lease_term_months))
+  const [buildingName, setBuildingName] = useState(inv.building_name)
+  const [buildingAddress, setBuildingAddress] = useState(inv.building_address ?? '')
+  const [amount, setAmount] = useState(String(inv.amount))
+  const [invoiceDate, setInvoiceDate] = useState(inv.invoice_date)
+  const [dueDate, setDueDate] = useState(inv.due_date)
+
   const pdf = attachments.find(a => a.kind === 'invoice_pdf')
   const others = attachments.filter(a => a.kind !== 'invoice_pdf')
   const apSuggested = !inv.ap_email && apContact?.ap_email
@@ -800,10 +811,22 @@ function InvoiceDetail(props: {
         <div className="panel">
           <h3>Invoice</h3>
           <dl className="facts">
-            <dt>Tenant</dt><dd>{inv.tenant_name}</dd>
+            <dt>Tenant</dt><dd>
+              <input
+                className="fact-input"
+                value={tenant}
+                onChange={e => setTenant(e.target.value)}
+                onBlur={() => {
+                  const v = tenant.trim()
+                  if (v && v !== inv.tenant_name) props.onPatch(inv.id, { tenant_name: v }, 'Tenant saved')
+                  else if (!v) setTenant(inv.tenant_name)
+                }}
+              />
+            </dd>
             <dt>Unit</dt><dd>
               <input
-                className="unit-input"
+                className="fact-input"
+                style={{ width: 100 }}
                 value={unit}
                 onChange={e => setUnit(e.target.value)}
                 onBlur={() => {
@@ -813,12 +836,99 @@ function InvoiceDetail(props: {
                 placeholder="e.g. 307"
               />
             </dd>
-            <dt>Lease start</dt><dd>{shortDate(inv.lease_start)}<MoveInPill leaseStart={inv.lease_start} today={today} /></dd>
-            <dt>Lease term</dt><dd>{inv.lease_term_months} months</dd>
-            <dt>Bill to</dt><dd>{inv.building_name}{inv.building_address ? <><br /><span className="muted">{inv.building_address}</span></> : null}</dd>
-            <dt>Amount</dt><dd><strong>{usd(inv.amount)}</strong></dd>
-            <dt>Invoice date</dt><dd>{shortDate(inv.invoice_date)}</dd>
-            <dt>Due</dt><dd>{shortDate(inv.due_date)}</dd>
+            <dt>Lease start</dt><dd>
+              <input
+                className="fact-input"
+                type="date"
+                style={{ width: 150 }}
+                value={leaseStart ?? ''}
+                onChange={e => setLeaseStart(e.target.value)}
+                onBlur={() => {
+                  if (!leaseStart || leaseStart === inv.lease_start) return
+                  const newDue = addDays(leaseStart, 30)
+                  setDueDate(newDue)
+                  props.onPatch(inv.id, { lease_start: leaseStart, due_date: newDue }, 'Lease start saved — due date moved with it')
+                }}
+              />
+              <MoveInPill leaseStart={leaseStart} today={today} />
+            </dd>
+            <dt>Lease term</dt><dd>
+              <input
+                className="fact-input"
+                type="number"
+                min={1}
+                style={{ width: 70 }}
+                value={leaseTerm}
+                onChange={e => setLeaseTerm(e.target.value)}
+                onBlur={() => {
+                  const n = parseInt(leaseTerm, 10)
+                  if (!Number.isFinite(n) || n <= 0) { setLeaseTerm(String(inv.lease_term_months)); return }
+                  if (n !== inv.lease_term_months) props.onPatch(inv.id, { lease_term_months: n }, 'Lease term saved')
+                }}
+              /> months
+            </dd>
+            <dt>Bill to</dt><dd>
+              <div className="bill-to">
+                <input
+                  className="fact-input"
+                  value={buildingName}
+                  onChange={e => setBuildingName(e.target.value)}
+                  onBlur={() => {
+                    const v = buildingName.trim()
+                    if (v && v !== inv.building_name) props.onPatch(inv.id, { building_name: v }, 'Building saved')
+                    else if (!v) setBuildingName(inv.building_name)
+                  }}
+                />
+                <input
+                  className="fact-input"
+                  value={buildingAddress}
+                  onChange={e => setBuildingAddress(e.target.value)}
+                  onBlur={() => {
+                    const v = buildingAddress.trim()
+                    if (v !== (inv.building_address ?? '')) props.onPatch(inv.id, { building_address: v || null }, 'Address saved')
+                  }}
+                  placeholder="Address (optional)"
+                />
+              </div>
+            </dd>
+            <dt>Amount</dt><dd>
+              <input
+                className="fact-input"
+                style={{ width: 110 }}
+                inputMode="decimal"
+                value={amount}
+                onChange={e => setAmount(e.target.value)}
+                onBlur={() => {
+                  const n = Number(amount.replace(/[$,]/g, ''))
+                  if (!Number.isFinite(n) || n <= 0) { setAmount(String(inv.amount)); return }
+                  if (n !== inv.amount) props.onPatch(inv.id, { amount: n }, 'Amount saved')
+                }}
+              />
+            </dd>
+            <dt>Invoice date</dt><dd>
+              <input
+                className="fact-input"
+                type="date"
+                style={{ width: 150 }}
+                value={invoiceDate ?? ''}
+                onChange={e => setInvoiceDate(e.target.value)}
+                onBlur={() => {
+                  if (invoiceDate && invoiceDate !== inv.invoice_date) props.onPatch(inv.id, { invoice_date: invoiceDate }, 'Invoice date saved')
+                }}
+              />
+            </dd>
+            <dt>Due</dt><dd>
+              <input
+                className="fact-input"
+                type="date"
+                style={{ width: 150 }}
+                value={dueDate ?? ''}
+                onChange={e => setDueDate(e.target.value)}
+                onBlur={() => {
+                  if (dueDate && dueDate !== inv.due_date) props.onPatch(inv.id, { due_date: dueDate }, 'Due date saved')
+                }}
+              />
+            </dd>
           </dl>
           {pdf && <button className="btn btn-ghost" onClick={() => props.onOpenFile(pdf.storage_path)}>View invoice PDF</button>}
           {pdf && inv.pdf_stale && <p className="hint bad-text">Deal details changed since this PDF was made. Regenerate before it goes to {BROKER_NAME}.</p>}
@@ -1054,8 +1164,10 @@ const css = `
 .pipe .dot { width:7px; height:7px; border-radius:50%; display:inline-block; }
 .agent-tag { margin-left:6px; padding:1px 7px; border-radius:999px; background:#F1F1EF; color:${C.muted}; font-size:10.5px; font-weight:700; vertical-align:2px; }
 .movein-pill { display:inline-flex; margin-left:6px; padding:2px 7px; border-radius:999px; font-size:10.5px; font-weight:700; white-space:nowrap; vertical-align:1px; }
-.facts .unit-input { font:13px "Inter",sans-serif; color:${C.ink}; background:#fff; border:1px solid ${C.border}; border-radius:6px; padding:3px 7px; width:100px; outline:none; }
-.facts .unit-input:focus { border-color:${C.pink}; }
+.facts .fact-input { font:13px "Inter",sans-serif; color:${C.ink}; background:#fff; border:1px solid ${C.border}; border-radius:6px; padding:3px 7px; width:100%; outline:none; }
+.facts .fact-input:focus { border-color:${C.pink}; }
+.facts dd { display:flex; align-items:center; gap:0; flex-wrap:wrap; }
+.facts .bill-to { display:flex; flex-direction:column; gap:4px; width:100%; }
 .ar { background:${C.bg}; color:${C.text}; font-family:"Inter",sans-serif; min-height:100vh; }
 .ar *, .ar *::before, .ar *::after { box-sizing:border-box; }
 body { margin:0; }
