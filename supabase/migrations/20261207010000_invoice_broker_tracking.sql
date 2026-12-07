@@ -33,3 +33,9 @@ update public.invoices set ap_email = null
 update public.invoices i set ap_email = c.ap_email, ap_cc_emails = coalesce(c.ap_cc_emails, '{}')
   from public.building_ap_contacts c
   where i.status = 'draft' and i.ap_email is null and c.building_id = i.building_id;
+
+-- 4. Agent splits. Company lead: agent 60 / company 40. Personal lead: agent 80 / company 20.
+alter table public.invoices add column if not exists lead_type text not null default 'company'
+  check (lead_type in ('company', 'personal'));
+-- Seb's four current deals are all his personal leads.
+update public.invoices set lead_type = 'personal' where lower(agent_id) = 'seb@miamiapartmentguy.com';

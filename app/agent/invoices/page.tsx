@@ -2,7 +2,7 @@
 
 export const dynamic = 'force-dynamic'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
 
 // ── /agent/invoices — Accounts Receivable ─────────────────────────────────────
@@ -37,6 +37,7 @@ type Invoice = {
   sequence_paused: boolean
   sent_at: string | null
   broker_sent_at: string | null
+  lead_type: 'company' | 'personal'
   last_email_at: string | null
   acknowledged_at: string | null
   payment_eta: string | null
@@ -52,7 +53,11 @@ type ClosedDeal = { id: number; name: string; building_name: string | null; unit
 
 type AuthStatus = 'loading' | 'idle' | 'denied' | 'approved'
 type Filter = 'all' | 'needs' | 'ready' | 'jose' | 'open' | 'overdue' | 'paid'
-type AgentView = 'all' | 'don' | 'seb'
+type AgentView = 'mine' | 'seb' | 'owner'
+
+// Agent split on agent-closed deals. Don's own deals aren't split.
+const AGENT_PCT = { company: 0.6, personal: 0.8 } as const
+const SPLIT_LABEL = { company: 'Company 60/40', personal: 'Personal 80/20' } as const
 
 const OWNER_EMAIL = 'doguhankar1@gmail.com'
 const BROKER_NAME = 'Jose'
@@ -61,6 +66,12 @@ const AGENT_LABEL: Record<string, string> = {
   'seb@miamiapartmentguy.com': 'Seb',
 }
 const agentLabel = (email: string) => AGENT_LABEL[email.toLowerCase()] ?? email.split('@')[0]
+const isDonDeal = (inv: { agent_id: string }) => inv.agent_id.toLowerCase() === OWNER_EMAIL
+function splitOf(inv: { agent_id: string; amount: number; lead_type: 'company' | 'personal' }) {
+  if (isDonDeal(inv)) return { agent: inv.amount, company: 0 }
+  const agent = Math.round(inv.amount * AGENT_PCT[inv.lead_type ?? 'company'] * 100) / 100
+  return { agent, company: Math.round((inv.amount - agent) * 100) / 100 }
+}
 
 const BUCKET = 'invoices'
 const W9_PATH = '_shared/w9.pdf'
@@ -158,7 +169,7 @@ export default function InvoicesPage() {
   const [apContacts, setApContacts] = useState<Record<string, ApContact>>({})
   const [w9OnFile, setW9OnFile] = useState(false)
   const [filter, setFilter] = useState<Filter>('all')
-  const [agentView, setAgentView] = useState<AgentView>('all')
+  const [agentView, setAgentView] = useState<AgentView>('owner')
   const [query, setQuery] = useState('')
   const [openId, setOpenId] = useState<number | null>(null)
   const [toast, setToast] = useState<string | null>(null)
@@ -228,9 +239,8 @@ export default function InvoicesPage() {
   // ── derived ────────────────────────────────────────────────────────────────
   const isOwner = user?.email === OWNER_EMAIL
   const scoped = useMemo(() => invoices.filter(i => {
-    if (!isOwner || agentView === 'all') return true
-    const owner = i.agent_id.toLowerCase()
-    return agentView === 'don' ? owner === OWNER_EMAIL : owner !== OWNER_EMAIL
+    if (!isOwner || agentView === 'owner') return true
+    return agentView === 'mine' ? isDonDeal(i) : !isDonDeal(i)
   }), [invoices, isOwner, agentView])
   const live = scoped.filter(i => i.status !== 'void')
   const billed = live.filter(i => i.status !== 'draft' && i.status !== 'with_broker')
@@ -257,6 +267,7 @@ export default function InvoicesPage() {
     }
     return ids
   }, [scoped, attachments, w9OnFile])
+  const showSplits = isOwner ? agentView !== 'mine' : live.some(i => !isDonDeal(i))
   const needsInfo = drafts.filter(i => !readyIds.has(i.id))
   const readyForJose = drafts.filter(i => readyIds.has(i.id))
   const sum = (list: Invoice[]) => list.reduce((s, i) => s + i.amount, 0)
@@ -509,7 +520,7 @@ export default function InvoicesPage() {
         <div className="ar-head">
           <div>
             <h1>Invoices <span>· {live.length}</span></h1>
-            <p>{isOwner ? `Yours and Seb's, from draft to ${BROKER_NAME} to paid.` : "Every invoice you send, tracked until it's paid."}</p>
+            <p>{!isOwner ? 'Your deals and your cut, from draft to paid.' : agentView === 'owner' ? `Everyone's invoices with each agent's split.` : agentView === 'seb' ? "Seb's deals and his cut." : 'Your deals.'}</p>
           </div>
           <button className="btn btn-pink" onClick={openNew}>+ New invoice</button>
         </div>
@@ -520,11 +531,25 @@ export default function InvoicesPage() {
 
         {isOwner && (
           <div className="seg" style={{ width: 'fit-content', marginBottom: 12 }} role="group" aria-label="Agent">
-            {([['all', 'Everyone'], ['don', 'Don'], ['seb', 'Seb']] as [AgentView, string][]).map(([k, label]) => (
+            {([['mine', 'My invoices'], ['seb', "Seb's"], ['owner', 'Owner · splits']] as [AgentView, string][]).map(([k, label]) => (
               <button key={k} className={agentView === k ? 'on' : ''} onClick={() => setAgentView(k)}>{label}</button>
             ))}
           </div>
         )}
+
+        {(() => {
+          const agentDeals = live.filter(i => !isDonDeal(i))
+          if (!agentDeals.length || (isOwner && agentView === 'mine')) return null
+          const agentCut = agentDeals.reduce((s, i) => s + splitOf(i).agent, 0)
+          const companyCut = agentDeals.reduce((s, i) => s + splitOf(i).company, 0)
+          return (
+            <div className="ar-split">
+              {isOwner
+                ? <><span>Seb's cut <strong>{usd(agentCut)}</strong></span><span>Company cut <strong>{usd(companyCut)}</strong></span><span className="muted">on {usdWhole(sum(agentDeals))} billed by Seb</span></>
+                : <><span>Your cut <strong>{usd(agentCut)}</strong></span><span className="muted">of {usdWhole(sum(agentDeals))} billed</span></>}
+            </div>
+          )
+        })()}
 
         <section className="ar-pipe" aria-label="Invoice pipeline">
           {pipeline.map(stage => (
@@ -573,50 +598,81 @@ export default function InvoicesPage() {
         </div>
 
         <section className="ar-list">
-          {visible.length === 0 && (
+          {visible.length === 0 ? (
             <div className="ar-empty">
               {invoices.length === 0
                 ? <>No invoices yet. Close a deal in your pipeline and its invoice shows up here as a draft, or tap <strong>+ New invoice</strong> to make one from a deal you already closed.</>
                 : 'Nothing matches this filter.'}
             </div>
-          )}
+          ) : (
+          <div className="tbl-wrap">
+          <table className="tbl">
+            <thead>
+              <tr>
+                <th>Client name</th>
+                <th>Invoice</th>
+                <th>Move in date</th>
+                <th>Invoice due date</th>
+                <th>Follow up emails</th>
+                <th>Received?</th>
+                {showSplits && <th>Split</th>}
+                {showSplits && <th>{isOwner ? "Seb's cut" : 'Your cut'}</th>}
+                {showSplits && isOwner && <th>Company cut</th>}
+              </tr>
+            </thead>
+            <tbody>
           {visible.map(inv => {
             const tone = agingTone(inv, today)
-            const age = ageOf(inv, today)
             const overdueDays = daysBetween(inv.due_date, today)
             const { checks, ready } = readiness(inv)
             const isOpen = openId === inv.id
             const [sBg, sFg] = STATUS_TONE[inv.status]
-            const [aBg, aFg] = TONE[tone]
-            const ageLabel =
-              inv.status === 'paid' ? `Paid ${shortDate(toEasternDate(inv.paid_at))}`
-              : isOverdue(inv, today) ? `${overdueDays}d overdue`
-              : inv.status === 'draft' ? 'Not sent'
-              : inv.status === 'with_broker' ? `${BROKER_NAME} · ${Math.max(0, daysBetween(toEasternDate(inv.broker_sent_at) ?? today, today))}d`
-              : `${age} day${age === 1 ? '' : 's'}`
+            const followUps = emails.filter(e => e.invoice_id === inv.id && e.status === 'sent')
+            const lastFollowUp = followUps[followUps.length - 1]
+            const split = splitOf(inv)
+            const agentDeal = !isDonDeal(inv)
+            const cols = 6 + (showSplits ? (isOwner ? 3 : 2) : 0)
             return (
-              <article key={inv.id} className={`inv tone-${tone} ${isOpen ? 'open' : ''}`}>
-                <button className="inv-row" onClick={() => setOpenId(isOpen ? null : inv.id)} aria-expanded={isOpen}>
-                  <div className="c-num">
-                    <span className="mono">{inv.invoice_number}</span>
-                    <span className="badge" style={{ background: sBg, color: sFg }}>{STATUS_LABEL[inv.status]}{inv.sequence_paused && inv.status !== 'paid' ? ' · paused' : ''}</span>
-                  </div>
-                  <div className="c-who">
-                    <strong>{inv.tenant_name}{isOwner && <span className="agent-tag">{agentLabel(inv.agent_id)}</span>}</strong>
-                    <span>{inv.building_name} · Unit {inv.unit_number}</span>
-                  </div>
-                  <div className="c-amt">{usd(inv.amount)}</div>
-                  <div className="c-dates">
-                    <span>Due {shortDate(inv.due_date)}</span>
-                    <span className="muted">{inv.sent_at ? `Sent ${shortDate(toEasternDate(inv.sent_at))}` : inv.broker_sent_at ? `To ${BROKER_NAME} ${shortDate(toEasternDate(inv.broker_sent_at))}` : `Made ${shortDate(inv.invoice_date)}`}</span>
-                  </div>
-                  <div className="c-age">
-                    <span className="chip" style={{ background: aBg, color: aFg }}>{ageLabel}</span>
-                    {inv.status === 'draft' && <span className={`chip ${ready ? 'chip-ready' : 'chip-todo'}`}>{ready ? 'Ready' : `${checks.filter(c => !c.ok).length} to do`}</span>}
-                  </div>
-                </button>
-
+              <Fragment key={inv.id}>
+                <tr className={`tr tone-${tone} ${isOpen ? 'open' : ''}`} onClick={() => setOpenId(isOpen ? null : inv.id)} aria-expanded={isOpen}>
+                  <td>
+                    <strong>{inv.tenant_name}</strong>
+                    {isOwner && agentView === 'owner' && <span className="agent-tag">{agentLabel(inv.agent_id)}</span>}
+                    <div className="muted">{inv.building_name} · #{inv.unit_number}</div>
+                  </td>
+                  <td>
+                    <strong>{usd(inv.amount)}</strong>
+                    <div><span className="badge" style={{ background: sBg, color: sFg }}>{STATUS_LABEL[inv.status]}</span>
+                      {inv.status === 'draft' && <span className={`chip ${ready ? 'chip-ready' : 'chip-todo'}`} style={{ marginLeft: 4 }}>{ready ? 'Ready' : `${checks.filter(c => !c.ok).length} to do`}</span>}</div>
+                  </td>
+                  <td>{shortDate(inv.lease_start)}</td>
+                  <td className={isOverdue(inv, today) ? 'bad-text' : ''}>
+                    {shortDate(inv.due_date)}
+                    {isOverdue(inv, today) && <div className="muted">{overdueDays}d overdue</div>}
+                  </td>
+                  <td>
+                    <strong>{followUps.length}</strong>
+                    {lastFollowUp && <div className="muted">Last {shortDate(toEasternDate(lastFollowUp.sent_at))}</div>}
+                  </td>
+                  <td>{inv.status === 'paid'
+                    ? <span className="ok-text">Yes · {usdWhole(inv.paid_amount ?? inv.amount)}<div className="muted">{shortDate(toEasternDate(inv.paid_at))}</div></span>
+                    : <span className="muted">No</span>}</td>
+                  {showSplits && (
+                    <td onClick={e => e.stopPropagation()}>
+                      {!agentDeal ? <span className="muted">—</span> : isOwner ? (
+                        <select className="split-sel" value={inv.lead_type} aria-label={`Lead type for ${inv.tenant_name}`}
+                          onChange={e => patchInvoice(inv.id, { lead_type: e.target.value as Invoice['lead_type'] }, `Split set to ${SPLIT_LABEL[e.target.value as Invoice['lead_type']]}`)}>
+                          <option value="company">{SPLIT_LABEL.company}</option>
+                          <option value="personal">{SPLIT_LABEL.personal}</option>
+                        </select>
+                      ) : SPLIT_LABEL[inv.lead_type]}
+                    </td>
+                  )}
+                  {showSplits && <td>{agentDeal ? <strong>{usd(split.agent)}</strong> : <span className="muted">—</span>}</td>}
+                  {showSplits && isOwner && <td>{agentDeal ? usd(split.company) : <span className="muted">—</span>}</td>}
+                </tr>
                 {isOpen && (
+                  <tr className="tr-detail"><td colSpan={cols}>
                   <InvoiceDetail
                     inv={inv}
                     today={today}
@@ -634,10 +690,15 @@ export default function InvoicesPage() {
                     onRegen={regenPdf}
                     onSend={sendInvoice}
                   />
+                  </td></tr>
                 )}
-              </article>
+              </Fragment>
             )
           })}
+            </tbody>
+          </table>
+          </div>
+          )}
         </section>
 
         <section className="ar-strip">
@@ -909,6 +970,19 @@ function Strip({ label, value, note }: { label: string; value: string; note: str
 }
 
 const css = `
+.ar-split { display:flex; flex-wrap:wrap; gap:16px; align-items:baseline; background:#fff; border:1px solid ${C.border}; border-radius:12px; padding:10px 14px; margin-bottom:12px; font-size:13px; color:${C.text}; }
+.ar-split strong { font-size:16px; margin-left:4px; }
+.tbl-wrap { overflow-x:auto; background:#fff; border:1px solid ${C.border}; border-radius:14px; }
+.tbl { width:100%; min-width:760px; border-collapse:collapse; font-size:13px; }
+.tbl th { text-align:left; font-weight:700; font-size:11.5px; color:${C.muted}; padding:10px 12px; border-bottom:1px solid ${C.border}; white-space:nowrap; background:#FAFAF8; }
+.tbl td { padding:10px 12px; border-bottom:1px solid ${C.border}; vertical-align:top; color:${C.text}; }
+.tbl th + th, .tbl td + td { border-left:1px solid ${C.border}; }
+.tbl .tr { cursor:pointer; } .tbl .tr:hover { background:#FAFAF8; } .tbl .tr.open { background:#F7F7F5; }
+.tbl .tr.tone-red td:first-child { box-shadow:inset 3px 0 0 ${C.red}; }
+.tbl .muted { font-size:11.5px; }
+.tbl .tr-detail > td { padding:0; background:${C.bg}; }
+.ok-text { color:${C.green}; font-weight:600; }
+.split-sel { font:600 12px "Inter",sans-serif; border:1px solid ${C.border}; border-radius:8px; padding:4px 6px; background:#fff; color:${C.text}; }
 .ar-pipe { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; margin-bottom:12px; }
 @media (max-width:860px){ .ar-pipe { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 .pipe { display:flex; flex-direction:column; gap:2px; text-align:left; background:#fff; border:1px solid ${C.border}; border-radius:12px; padding:10px 12px; cursor:pointer; font:500 12px "Inter",sans-serif; color:${C.muted}; }
