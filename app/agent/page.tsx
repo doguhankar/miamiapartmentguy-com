@@ -39,6 +39,7 @@ interface Lead {
     leaseTerm: string
     marketRent: string
     invoiceEst: string
+    commissionOverride: string
   }
 }
 
@@ -72,6 +73,7 @@ interface DbLead {
   lease_start: string | null
   lease_term_months: number | null
   market_rent: number | null
+  commission_override: number | null
 }
 
 // Map DB stage value → COLUMNS key
@@ -138,7 +140,7 @@ function dbLeadToLead(row: DbLead): Lead {
       leaseTerm: row.lease_term_months != null ? String(row.lease_term_months) : '',
       marketRent: row.market_rent != null ? String(row.market_rent) : '',
       invoiceEst: '',
-      commissionOverride: '',
+      commissionOverride: row.commission_override != null ? String(row.commission_override) : '',
     },
   }
 }
@@ -457,12 +459,9 @@ export default function AgentPage() {
   }
 
   const updateLead = (leadId: string, updates: Partial<Lead>) => {
-    const updatedLeads = leads.map(l => l.id === leadId ? { ...l, ...updates } : l)
-    setLeads(updatedLeads)
-    // Also update selectedLead if it's the one being edited — keeps the input synced
-    if (selectedLead?.id === leadId) {
-      setSelectedLead({ ...selectedLead, ...updates })
-    }
+    // Functional updates so an async save landing later never overwrites newer state
+    setLeads(prev => prev.map(l => l.id === leadId ? { ...l, ...updates } : l))
+    setSelectedLead(prev => prev && prev.id === leadId ? { ...prev, ...updates } : prev)
     setLeadUpdates(prev => ({ ...prev, [leadId]: updates }))
   }
 
@@ -1433,7 +1432,11 @@ export default function AgentPage() {
             onArchiveNotesChange={setArchiveNotes}
             onArchiveCancel={() => { setArchivePopupOpen(false); setArchiveReason(''); setArchiveNotes('') }}
             onArchiveConfirm={handleArchiveLead}
-            onDealChange={(deal) => updateLead(selectedLead.id, { deal })}
+            onDealChange={(patch) => {
+              const id = selectedLead.id
+              setLeads(prev => prev.map(l => l.id === id ? { ...l, deal: { ...l.deal, ...patch } } : l))
+              setSelectedLead(prev => prev && prev.id === id ? { ...prev, deal: { ...prev.deal, ...patch } } : prev)
+            }}
             onLeadClosed={(deal, closed) => updateLead(selectedLead.id, { deal, column: 'applied', stage: 'Closed Won', commission_actual: closed.commission_actual ?? 0, closed_at: closed.closed_at })}
             onGenerateInvoice={() => generateInvoice(selectedLead.id)}
           />

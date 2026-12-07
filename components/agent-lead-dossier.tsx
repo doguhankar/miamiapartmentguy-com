@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { computeCommission } from '@/lib/lead-commission'
 
@@ -23,9 +23,10 @@ export type DossierLead = {
 type Building = { id: string; name: string; neighborhood: string | null; contact_emails: string[] | null; commission: string | null }
 
 type Deal = DossierLead['deal']
-type DealKey = 'building' | 'unit' | 'tour' | 'leaseStart' | 'leaseTerm' | 'marketRent'
+type DealKey = 'building' | 'unit' | 'tour' | 'leaseStart' | 'leaseTerm' | 'marketRent' | 'commissionOverride'
+type FieldKey = Exclude<DealKey, 'commissionOverride'>
 
-const DEAL_FIELDS: { key: DealKey; label: string; column: string; type: 'text' | 'date' | 'number'; placeholder?: string; required?: boolean }[] = [
+const DEAL_FIELDS: { key: FieldKey; label: string; column: string; type: 'text' | 'date' | 'number'; placeholder?: string; required?: boolean }[] = [
   { key: 'building', label: 'Building', column: 'building_name', type: 'text', placeholder: 'Building name', required: true },
   { key: 'unit', label: 'Unit', column: 'unit', type: 'text', placeholder: 'e.g. 1204' },
   { key: 'tour', label: 'First Tour', column: 'first_tour', type: 'date' },
@@ -33,6 +34,13 @@ const DEAL_FIELDS: { key: DealKey; label: string; column: string; type: 'text' |
   { key: 'leaseTerm', label: 'Term (months)', column: 'lease_term_months', type: 'number', placeholder: '12' },
   { key: 'marketRent', label: 'Market Rent', column: 'market_rent', type: 'text', placeholder: '$2,500', required: true },
 ]
+
+const DEAL_COLUMNS: Record<DealKey, { column: string; label: string }> = {
+  ...Object.fromEntries(DEAL_FIELDS.map(f => [f.key, { column: f.column, label: f.label }])) as Record<FieldKey, { column: string; label: string }>,
+  commissionOverride: { column: 'commission_override', label: 'Commission' },
+}
+const DEAL_KEYS = Object.keys(DEAL_COLUMNS) as DealKey[]
+const AUTOSAVE_MS = 700
 
 function parseDealField(key: DealKey, raw: string): { value: string | number | null; error: string | null } {
   const text = raw.trim()
@@ -47,6 +55,10 @@ function parseDealField(key: DealKey, raw: string): { value: string | number | n
     return Number.isInteger(months) && months >= 1 && months <= 120 ? { value: months, error: null } : { value: null, error: 'Enter whole months, 1 to 120' }
   }
   if (!text) return { value: null, error: null }
+  if (key === 'commissionOverride') {
+    const amount = Number(text.replace(/[$,\s]/g, ''))
+    return Number.isFinite(amount) && amount >= 0 ? { value: amount, error: null } : { value: null, error: 'Enter a dollar amount' }
+  }
   const rent = Number(text.replace(/[$,\s]/g, ''))
   return Number.isFinite(rent) && rent > 0 ? { value: rent, error: null } : { value: null, error: 'Enter a rent above $0' }
 }
@@ -129,7 +141,7 @@ export default function AgentLeadDossier({
   onArchiveNotesChange: (value: string) => void
   onArchiveCancel: () => void
   onArchiveConfirm: () => void
-  onDealChange: (deal: Deal) => void
+  onDealChange: (patch: Partial<Deal>) => void
   onLeadClosed: (deal: Deal, closed: { commission_actual: number | null; closed_at: string }) => void
   onGenerateInvoice: () => void
 }) {
@@ -142,38 +154,101 @@ export default function AgentLeadDossier({
   const [deal, setDeal] = useState<Deal>(lead.deal)
   const [dealErrors, setDealErrors] = useState<Partial<Record<DealKey, string>>>({})
   const [saveError, setSaveError] = useState<string | null>(null)
+  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle')
   const [closeNotice, setCloseNotice] = useState<string | null>(null)
   const [closing, setClosing] = useState(false)
   const [notes, setNotes] = useState(lead.notes ?? '')
   useEffect(() => { setNotes(lead.notes ?? '') }, [lead.id])
 
+  // Deal autosave. Values live in refs so a save never reads a stale render, and anything
+  // still pending is flushed when the panel closes, the lead switches, or the tab is hidden
+  // (closing the panel on mobile unmounts the input without ever firing blur).
+  const dealRef = useRef<Deal>(lead.deal)
+  const savedRef = useRef<Deal>(lead.deal)
+  const dirtyRef = useRef<Set<DealKey>>(new Set())
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const mountedRef = useRef(true)
+  const onDealChangeRef = useRef(onDealChange)
+  onDealChangeRef.current = onDealChange
+  useEffect(() => () => { mountedRef.current = false }, [])
+
+  const flushDeal = useCallback(async (leadId: string, keys?: DealKey[]) => {
+    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
+    const pending = (keys ?? [...dirtyRef.current]).filter(k => dirtyRef.current.has(k))
+    if (!pending.length) return
+    const current = dealRef.current
+    const patch: Record<string, string | number | null> = {}
+    const errors: Partial<Record<DealKey, string>> = {}
+    const toSave: DealKey[] = []
+    for (const key of pending) {
+      const { value, error } = parseDealField(key, current[key])
+      if (error) { errors[key] = error; continue }
+      dirtyRef.current.delete(key)
+      if (current[key] === savedRef.current[key]) continue
+      patch[DEAL_COLUMNS[key].column] = value
+      toSave.push(key)
+    }
+    if (mountedRef.current) setDealErrors(prev => ({ ...prev, ...Object.fromEntries(pending.map(k => [k, errors[k]])) }))
+    if (!toSave.length) return
+    if (mountedRef.current) { setSaveError(null); setSaveState('saving') }
+    const { data, error } = await createClient().from('leads').update(patch).eq('id', Number(leadId)).select('id')
+    if (error || !data?.length) {
+      toSave.forEach(k => dirtyRef.current.add(k))
+      const label = toSave.map(k => DEAL_COLUMNS[k].label).join(', ')
+      if (mountedRef.current) {
+        setSaveState('idle')
+        setSaveError(error ? `Couldn't save ${label}: ${error.message}` : `Couldn't save ${label}: no rows were updated (check permissions).`)
+      }
+      return
+    }
+    const saved = Object.fromEntries(toSave.map(k => [k, current[k]])) as Partial<Deal>
+    savedRef.current = { ...savedRef.current, ...saved }
+    onDealChangeRef.current(saved)
+    if (mountedRef.current) setSaveState(dirtyRef.current.size ? 'idle' : 'saved')
+  }, [])
+
   useEffect(() => {
+    const leadId = lead.id
+    dealRef.current = lead.deal
+    savedRef.current = lead.deal
+    dirtyRef.current = new Set()
     setDeal(lead.deal)
     setDealErrors({})
     setSaveError(null)
+    setSaveState('idle')
     setCloseNotice(null)
-  }, [lead.id])
-
-  const saveDealField = async (key: DealKey) => {
-    const field = DEAL_FIELDS.find(f => f.key === key)!
-    const { value, error } = parseDealField(key, deal[key])
-    setDealErrors(current => ({ ...current, [key]: error ?? undefined }))
-    if (error || deal[key] === lead.deal[key]) return
-    setSaveError(null)
-    const { data, error: dbError } = await createClient().from('leads').update({ [field.column]: value }).eq('id', Number(lead.id)).select('id')
-    if (dbError || !data?.length) {
-      setSaveError(dbError ? `Couldn't save ${field.label}: ${dbError.message}` : `Couldn't save ${field.label}: no rows were updated (check permissions).`)
-      return
+    const onHide = () => { if (document.visibilityState === 'hidden') void flushDeal(leadId) }
+    const onPageHide = () => { void flushDeal(leadId) }
+    document.addEventListener('visibilitychange', onHide)
+    window.addEventListener('pagehide', onPageHide)
+    return () => {
+      document.removeEventListener('visibilitychange', onHide)
+      window.removeEventListener('pagehide', onPageHide)
+      void flushDeal(leadId)
     }
-    onDealChange(deal)
+  }, [lead.id, flushDeal])
+
+  const editDeal = (key: DealKey, value: string) => {
+    dealRef.current = { ...dealRef.current, [key]: value }
+    dirtyRef.current.add(key)
+    setDeal(dealRef.current)
+    setSaveState('idle')
+    if (timerRef.current) clearTimeout(timerRef.current)
+    const leadId = lead.id
+    timerRef.current = setTimeout(() => { void flushDeal(leadId) }, AUTOSAVE_MS)
   }
+
+  const saveDealField = (key: DealKey) => flushDeal(lead.id, [key])
 
   const closeLead = async () => {
     if (closing) return
+    if (timerRef.current) { clearTimeout(timerRef.current); timerRef.current = null }
     setSaveError(null)
     setCloseNotice(null)
     const errors: Partial<Record<DealKey, string>> = {}
-    const values = {} as Record<DealKey, string | number | null>
+    const values = {} as Record<FieldKey, string | number | null>
+    const overrideParsed = parseDealField('commissionOverride', deal.commissionOverride)
+    if (overrideParsed.error) errors.commissionOverride = overrideParsed.error
     for (const field of DEAL_FIELDS) {
       const result = parseDealField(field.key, deal[field.key])
       values[field.key] = result.value
@@ -189,9 +264,8 @@ export default function AgentLeadDossier({
     const match = buildings.find(b => b.name.trim().toLowerCase() === buildingName.toLowerCase())
 
     // If Don entered a manual commission override, use it. Otherwise auto-compute.
-    const overrideRaw = deal.commissionOverride.trim()
-    const overrideNum = overrideRaw ? Number(overrideRaw.replace(/[$,\s]/g, '')) : NaN
-    const commission = Number.isFinite(overrideNum) && overrideNum >= 0
+    const overrideNum = overrideParsed.value as number | null
+    const commission = overrideNum != null
       ? { amount: overrideNum, reason: null }
       : match
         ? computeCommission(match.commission, rent, term)
@@ -206,6 +280,7 @@ export default function AgentLeadDossier({
       lease_start: values.leaseStart,
       lease_term_months: term,
       market_rent: rent,
+      commission_override: overrideNum,
       stage: 'Closed Won',
       closed_at: closedAt,
       lease_rent: rent,
@@ -217,6 +292,9 @@ export default function AgentLeadDossier({
       setSaveError(error ? `Couldn't close lead: ${error.message}` : "Couldn't close lead: no rows were updated (check permissions).")
       return
     }
+    dirtyRef.current = new Set()
+    savedRef.current = { ...deal }
+    setSaveState('saved')
     if (commission.reason) setCloseNotice(`Lead closed. ${commission.reason}; commission_actual was left empty.`)
     onLeadClosed(deal, { commission_actual: commission.amount, closed_at: closedAt })
     onGenerateInvoice()
@@ -477,7 +555,11 @@ export default function AgentLeadDossier({
 
         {/* DEAL INFO */}
         <section style={{ background: '#fff', borderRadius: 20, padding: '24px', boxShadow: '0 2px 12px rgba(0,0,0,0.06)' }}>
-          <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700, color: '#222222', display: 'flex', alignItems: 'center', gap: 8 }}>🤝 Deal Info</h3>
+          <h3 style={{ margin: 0, fontSize: 15, fontWeight: 700, color: '#222222', display: 'flex', alignItems: 'center', gap: 8 }}>🤝 Deal Info
+            <span aria-live="polite" style={{ marginLeft: 'auto', fontSize: 12, fontWeight: 600, color: saveState === 'saved' ? '#2E9E6A' : '#717171' }}>
+              {saveState === 'saving' ? 'Saving…' : saveState === 'saved' ? 'Saved ✓' : ''}
+            </span>
+          </h3>
           <datalist id="deal-building-options">
             {buildings.map(b => <option key={b.id} value={b.name} />)}
           </datalist>
@@ -501,8 +583,8 @@ export default function AgentLeadDossier({
                     placeholder={field.placeholder}
                     aria-invalid={Boolean(error)}
                     aria-describedby={error ? `${inputId}-error` : undefined}
-                    onChange={e => setDeal(current => ({ ...current, [field.key]: e.target.value }))}
-                    onBlur={() => saveDealField(field.key)}
+                    onChange={e => editDeal(field.key, e.target.value)}
+                    onBlur={() => { void saveDealField(field.key) }}
                     style={{ width: '100%', boxSizing: 'border-box', background: '#F7F7F5', border: `1px solid ${error ? '#D9534F' : '#EBEBEB'}`, borderRadius: 10, padding: '10px 12px', fontSize: 14, color: '#222222', outline: 'none' }}
                   />
                   {error && <span id={`${inputId}-error`} role="alert" style={{ color: '#D9534F', fontSize: 12 }}>{error}</span>}
@@ -521,10 +603,14 @@ export default function AgentLeadDossier({
                 inputMode="decimal"
                 placeholder="Auto from rule"
                 value={deal.commissionOverride}
-                onChange={e => setDeal(current => ({ ...current, commissionOverride: e.target.value }))}
-                style={{ width: '100%', boxSizing: 'border-box', background: '#F7F7F5', border: '1px solid #EBEBEB', borderRadius: 10, padding: '10px 12px', fontSize: 14, color: '#222222', outline: 'none' }}
+                aria-invalid={Boolean(dealErrors.commissionOverride)}
+                onChange={e => editDeal('commissionOverride', e.target.value)}
+                onBlur={() => { void saveDealField('commissionOverride') }}
+                style={{ width: '100%', boxSizing: 'border-box', background: '#F7F7F5', border: `1px solid ${dealErrors.commissionOverride ? '#D9534F' : '#EBEBEB'}`, borderRadius: 10, padding: '10px 12px', fontSize: 14, color: '#222222', outline: 'none' }}
               />
-              <span style={{ color: '#717171', fontSize: 11 }}>Leave blank to auto-compute from building rule</span>
+              {dealErrors.commissionOverride
+                ? <span role="alert" style={{ color: '#D9534F', fontSize: 12 }}>{dealErrors.commissionOverride}</span>
+                : <span style={{ color: '#717171', fontSize: 11 }}>Leave blank to auto-compute from building rule</span>}
             </div>
           </div>
           {saveError && (
