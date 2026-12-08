@@ -199,6 +199,24 @@ const TONE: Record<'green' | 'amber' | 'red' | 'gray', [string, string]> = {
   gray: ['#F1F1EF', C.faint],
 }
 
+// Subject + body for the "do it yourself in Gmail" path — mirrors the tone of the
+// automated /api/invoices/send email so a manually-sent one reads the same way.
+function buildApEmailText(inv: Invoice) {
+  const unit = inv.unit_number && inv.unit_number !== 'n/a' ? ` #${inv.unit_number}` : ''
+  const subject = `Invoice – ${inv.tenant_name} | ${inv.building_name} | ${inv.invoice_number}`
+  const body = [
+    `Hi,`,
+    ``,
+    `Please see the attached invoice for ${inv.tenant_name} at ${inv.building_name}${unit}. W-9 is attached as well.`,
+    ``,
+    `Let me know if you need anything else — thank you!`,
+    ``,
+    agentLabel(inv.agent_id),
+    `Miami Apartment Guy`,
+  ].join('\n')
+  return { subject, body }
+}
+
 export default function InvoicesPage() {
   const [authStatus, setAuthStatus] = useState<AuthStatus>('loading')
   const [user, setUser] = useState<{ email: string; name: string } | null>(null)
@@ -771,6 +789,7 @@ function InvoiceDetail(props: {
   const [notes, setNotes] = useState(inv.notes ?? '')
   const [unit, setUnit] = useState(inv.unit_number === 'n/a' ? '' : inv.unit_number)
   const [confirmSend, setConfirmSend] = useState(false)
+  const [copiedKit, setCopiedKit] = useState(false)
   // Collapsed by default — most invoices only need the one next-step action.
   // "Update every field" still works, it's just a tap away instead of always on screen.
   const [detailsOpen, setDetailsOpen] = useState(false)
@@ -840,6 +859,33 @@ function InvoiceDetail(props: {
               <button className="linkish" onClick={() => props.onPatch(inv.id, { status: 'draft', broker_sent_at: null }, 'Moved back to draft')}>Move back to draft</button>
             </div>
           </>
+        )}
+
+        {inv.ap_email && (inv.status === 'draft' || inv.status === 'with_broker') && (
+          <div className="send-kit">
+            <p className="hint" style={{ margin: '2px 0 6px' }}>Or send it yourself, from your own Gmail:</p>
+            <div className="next-actions">
+              <a
+                className="btn btn-ghost"
+                href={`mailto:${inv.ap_email}${inv.ap_cc_emails?.length ? `?cc=${encodeURIComponent(inv.ap_cc_emails.join(','))}&` : '?'}subject=${encodeURIComponent(buildApEmailText(inv).subject)}&body=${encodeURIComponent(buildApEmailText(inv).body)}`}
+              >
+                Open Gmail
+              </a>
+              {pdf && <button className="linkish" onClick={() => props.onOpenFile(pdf.storage_path)}>Save invoice PDF</button>}
+              <button className="linkish" onClick={() => props.onOpenFile(W9_PATH)}>Save W-9</button>
+              <button
+                className="linkish"
+                onClick={() => {
+                  navigator.clipboard?.writeText(buildApEmailText(inv).body).then(() => {
+                    setCopiedKit(true)
+                    setTimeout(() => setCopiedKit(false), 2000)
+                  }).catch(() => {})
+                }}
+              >
+                {copiedKit ? 'Copied ✓' : 'Copy email text'}
+              </button>
+            </div>
+          </div>
         )}
 
         {confirmSend && (
@@ -1291,6 +1337,7 @@ body { margin:0; }
 .next { margin-bottom:10px; }
 .next-row { margin-bottom:8px; }
 .next-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+.send-kit { margin-top:10px; padding-top:10px; border-top:1px dashed ${C.border}; }
 .next p.next-row { margin:0; font-size:13px; }
 .detail-toggles { margin-bottom:4px; font-size:13px; }
 .detail-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-top:12px; }
