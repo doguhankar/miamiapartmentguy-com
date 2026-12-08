@@ -2,7 +2,7 @@
 
 export const dynamic = 'force-dynamic'
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { addDays } from '@/lib/ar-invoices'
 
@@ -56,12 +56,9 @@ type ClosedDeal = { id: number; name: string; building_name: string | null; unit
 type AuthStatus = 'loading' | 'idle' | 'denied' | 'approved'
 type Filter = 'all' | 'needs' | 'ready' | 'jose' | 'open' | 'overdue' | 'paid'
 type AgentView = 'mine' | 'seb' | 'owner'
-type SortKey = 'client' | 'building' | 'amount' | 'status' | 'movein' | 'due' | 'followups' | 'received' | 'agentcut' | 'companycut'
-const STATUS_ORDER: Record<Status, number> = { draft: 0, with_broker: 1, sent: 2, acknowledged: 3, escalated: 4, paid: 5, void: 6 }
 
 // Agent split on agent-closed deals. Don's own deals aren't split.
 const AGENT_PCT = { company: 0.6, personal: 0.8 } as const
-const SPLIT_LABEL = { company: 'Company 60/40', personal: 'Personal 80/20' } as const
 
 const OWNER_EMAIL = 'doguhankar1@gmail.com'
 const BROKER_NAME = 'Jose'
@@ -117,14 +114,36 @@ function shortDate(iso: string | null) {
   const d = new Date(Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10)))
   return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
 }
-// Spreadsheet cells: 12/08/26
-function cellDate(iso: string | null) {
-  if (!iso) return '—'
-  return `${iso.slice(5, 7)}/${iso.slice(8, 10)}/${iso.slice(2, 4)}`
-}
 function toEasternDate(ts: string | null) {
   if (!ts) return null
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date(ts))
+}
+// Card-friendly date, no year: "Dec 1".
+function friendlyDate(iso: string | null) {
+  if (!iso) return '—'
+  const d = new Date(Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10)))
+  return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
+}
+const missingOf = (checks: { label: string; ok: boolean; na?: boolean }[]) =>
+  checks.filter(c => !c.ok && !c.na).map(c => c.label.replace(/\s*\(.*\)/, ''))
+
+// Initials + a soft tint, standing in for a photo on cards and in the drawer.
+const AVATAR_PALETTE = [
+  { bg: '#FDEEF3', fg: '#E0447B' },
+  { bg: '#E7F7F1', fg: '#0F6E56' },
+  { bg: '#EAF1FB', fg: '#2A5FA5' },
+  { bg: '#FBF3E7', fg: '#9A5B13' },
+  { bg: '#F2EAFB', fg: '#6B3FA0' },
+]
+function initials(name: string) {
+  const parts = name.trim().split(/\s+/)
+  return ((parts[0]?.[0] ?? '') + (parts[1]?.[0] ?? '')).toUpperCase()
+}
+function avatarStyle(name: string): { background: string; color: string } {
+  let h = 0
+  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0
+  const c = AVATAR_PALETTE[h % AVATAR_PALETTE.length]
+  return { background: c.bg, color: c.fg }
 }
 
 // Hot-pink "not moved in yet" until the lease-start date arrives, then green "moved in".
@@ -190,8 +209,6 @@ export default function InvoicesPage() {
   const [w9OnFile, setW9OnFile] = useState(false)
   const [filter, setFilter] = useState<Filter>('all')
   const [agentView, setAgentView] = useState<AgentView>('owner')
-  const [sortKey, setSortKey] = useState<SortKey>('due')
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc')
   const [query, setQuery] = useState('')
   const [openId, setOpenId] = useState<number | null>(null)
   const [toast, setToast] = useState<string | null>(null)
@@ -330,29 +347,6 @@ export default function InvoicesPage() {
         return a.invoice_date.localeCompare(b.invoice_date)
       })
   }, [scoped, filter, query, today, readyIds])
-
-  const sentFollowUps = (id: number) => emails.filter(e => e.invoice_id === id && e.status === 'sent').length
-  const sorted = useMemo(() => {
-    const val = (i: Invoice): string | number => {
-      switch (sortKey) {
-        case 'client': return i.tenant_name.toLowerCase()
-        case 'building': return `${i.building_name} ${i.unit_number}`.toLowerCase()
-        case 'amount': return i.amount
-        case 'status': return STATUS_ORDER[i.status]
-        case 'movein': return i.lease_start ?? ''
-        case 'due': return i.due_date
-        case 'followups': return emails.filter(e => e.invoice_id === i.id && e.status === 'sent').length
-        case 'received': return i.paid_at ?? ''
-        case 'agentcut': return isDonDeal(i) ? -1 : splitOf(i).agent
-        case 'companycut': return isDonDeal(i) ? -1 : splitOf(i).company
-      }
-    }
-    const dir = sortDir === 'asc' ? 1 : -1
-    return [...visible].sort((a, b) => {
-      const x = val(a), y = val(b)
-      return (x < y ? -1 : x > y ? 1 : a.id - b.id) * dir
-    })
-  }, [visible, sortKey, sortDir, emails])
 
   const readiness = (inv: Invoice) => {
     const atts = attachments.filter(a => a.invoice_id === inv.id)
@@ -589,10 +583,31 @@ export default function InvoicesPage() {
           <input className="ar-search" placeholder="Search client, building, invoice #…" value={query} onChange={e => setQuery(e.target.value)} />
         </div>
 
-        <div className="xl-tabs" role="tablist" aria-label="Status">
+        <div className="hero-stats">
+          <div className="stat">
+            <div className="stat-value">{usd(sum(visible))}</div>
+            <div className="stat-label">{visible.length} invoice{visible.length === 1 ? '' : 's'}</div>
+          </div>
+          {showSplits && (
+            <>
+              <div className="stat">
+                <div className="stat-value">{usd(visible.filter(i => !isDonDeal(i)).reduce((s, i) => s + splitOf(i).agent, 0))}</div>
+                <div className="stat-label">{isOwner ? "Seb's cut" : 'Your cut'}</div>
+              </div>
+              {isOwner && (
+                <div className="stat">
+                  <div className="stat-value">{usd(visible.filter(i => !isDonDeal(i)).reduce((s, i) => s + splitOf(i).company, 0))}</div>
+                  <div className="stat-label">Company cut</div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="filters-row" role="tablist" aria-label="Status">
           {([{ key: 'all', label: 'All', list: live }, ...pipeline, { key: 'overdue', label: 'Overdue', list: overdue }] as { key: Filter; label: string; list: Invoice[] }[]).map(t => (
-            <button key={t.key} role="tab" aria-selected={filter === t.key} className={filter === t.key ? 'on' : ''} onClick={() => setFilter(t.key)}>
-              {t.label} <span>{t.list.length}</span>
+            <button key={t.key} role="tab" aria-selected={filter === t.key} className={`pill ${filter === t.key ? 'active' : ''}`} onClick={() => setFilter(t.key)}>
+              {t.label} <span className="count">{t.list.length}</span>
             </button>
           ))}
         </div>
@@ -603,118 +618,52 @@ export default function InvoicesPage() {
               ? <>No invoices yet. Close a deal in your pipeline and its invoice shows up here as a draft, or tap <strong>+ New invoice</strong> to make one from a deal you already closed.</>
               : 'Nothing matches this filter.'}
           </div>
-        ) : (() => {
-          const columns: { key: SortKey | null; label: string; num?: boolean; show: boolean }[] = [
-            { key: 'client', label: 'Client name', show: true },
-            { key: 'building', label: 'Building', show: true },
-            { key: 'amount', label: 'Invoice', num: true, show: true },
-            { key: 'status', label: 'Status', show: true },
-            { key: 'movein', label: 'Move in date', show: true },
-            { key: 'due', label: 'Invoice due date', show: true },
-            { key: 'followups', label: 'Follow up emails', num: true, show: true },
-            { key: 'received', label: 'Received?', show: true },
-            { key: null, label: 'Split', show: showSplits },
-            { key: 'agentcut', label: isOwner ? "Seb's cut" : 'Your cut', num: true, show: showSplits },
-            { key: 'companycut', label: 'Company cut', num: true, show: showSplits && isOwner },
-          ]
-          const shown = columns.filter(c => c.show)
-          const agentRows = visible.filter(i => !isDonDeal(i))
-          return (
-          <div className="xl-wrap">
-          <table className="xl">
-            <thead>
-              <tr>
-                <th className="rn" aria-label="Row" />
-                {shown.map(c => (
-                  <th key={c.label} className={c.num ? 'num' : ''} aria-sort={c.key && sortKey === c.key ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}>
-                    {c.key ? (
-                      <button className="sort" onClick={() => { if (sortKey === c.key) setSortDir(d => d === 'asc' ? 'desc' : 'asc'); else { setSortKey(c.key!); setSortDir('asc') } }}>
-                        {c.label}<span className="arrow">{sortKey === c.key ? (sortDir === 'asc' ? '▲' : '▼') : ''}</span>
-                      </button>
-                    ) : c.label}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-          {sorted.map((inv, idx) => {
-            const { checks, ready } = readiness(inv)
-            const isOpen = openId === inv.id
-            const [sBg, sFg] = STATUS_TONE[inv.status]
-            const followUps = sentFollowUps(inv.id)
-            const split = splitOf(inv)
-            const agentDeal = !isDonDeal(inv)
-            const overdueNow = isOverdue(inv, today)
-            return (
-              <Fragment key={inv.id}>
-                <tr className={`${isOpen ? 'open' : ''} ${overdueNow ? 'late' : ''}`} onClick={() => setOpenId(isOpen ? null : inv.id)} aria-expanded={isOpen}>
-                  <td className="rn">{idx + 1}</td>
-                  <td className="client">{inv.tenant_name}{isOwner && agentView === 'owner' && <span className="agent-tag">{agentLabel(inv.agent_id)}</span>}</td>
-                  <td>{inv.building_name}{inv.unit_number && inv.unit_number !== 'n/a' ? ` #${inv.unit_number}` : ''}</td>
-                  <td className="num">{usd(inv.amount)}</td>
-                  <td>
-                    <span className="badge" style={{ background: sBg, color: sFg }}>{STATUS_LABEL[inv.status]}</span>
-                    {inv.status === 'draft' && <span className={`chip ${ready ? 'chip-ready' : 'chip-todo'}`} style={{ marginLeft: 4 }}>{ready ? 'Ready' : `${checks.filter(c => !c.ok).length} to do`}</span>}
-                  </td>
-                  <td>{cellDate(inv.lease_start)}<MoveInPill leaseStart={inv.lease_start} today={today} /></td>
-                  <td className={overdueNow ? 'bad-text' : ''}>{cellDate(inv.due_date)}{overdueNow ? ` · ${daysBetween(inv.due_date, today)}d late` : ''}</td>
-                  <td className="num">{followUps}</td>
-                  <td>{inv.status === 'paid' ? <span className="ok-text">Yes · {cellDate(toEasternDate(inv.paid_at))}</span> : <span className="muted">No</span>}</td>
-                  {showSplits && (
-                    <td onClick={e => e.stopPropagation()}>
-                      {!agentDeal ? <span className="muted">—</span> : isOwner ? (
-                        <select className="split-sel" value={inv.lead_type} aria-label={`Split for ${inv.tenant_name}`}
-                          onChange={e => patchInvoice(inv.id, { lead_type: e.target.value as Invoice['lead_type'] }, `Split set to ${SPLIT_LABEL[e.target.value as Invoice['lead_type']]}`)}>
-                          <option value="company">60/40</option>
-                          <option value="personal">80/20</option>
-                        </select>
-                      ) : inv.lead_type === 'personal' ? '80/20' : '60/40'}
-                    </td>
+        ) : (
+          <div className="card-grid">
+            {visible.map(inv => {
+              const { checks, ready } = readiness(inv)
+              const missing = missingOf(checks)
+              const overdueNow = isOverdue(inv, today)
+              const agentDeal = !isDonDeal(inv)
+              const split = splitOf(inv)
+              const [sBg, sFg] = STATUS_TONE[inv.status]
+              return (
+                <button key={inv.id} className="inv-card" onClick={() => setOpenId(inv.id)}>
+                  <div className="card-top">
+                    <div className="who">
+                      <div className="avatar" style={avatarStyle(inv.tenant_name)}>{initials(inv.tenant_name)}</div>
+                      <div className="who-text">
+                        <div className="who-name">
+                          {inv.tenant_name}
+                          {isOwner && agentView === 'owner' && <span className="agent-tag">{agentLabel(inv.agent_id)}</span>}
+                        </div>
+                        <div className="who-building">{inv.building_name}{inv.unit_number && inv.unit_number !== 'n/a' ? ` #${inv.unit_number}` : ''}</div>
+                      </div>
+                    </div>
+                    <div className="amount">{usd(inv.amount)}</div>
+                  </div>
+                  <div className="card-bottom">
+                    {inv.status === 'draft' ? (
+                      <span className={`chip ${ready ? 'chip-ready' : 'chip-todo'}`}>{ready ? `Ready for ${BROKER_NAME}` : `${missing.length} to do`}</span>
+                    ) : (
+                      <span className="badge" style={{ background: sBg, color: sFg }}>{STATUS_LABEL[inv.status]}</span>
+                    )}
+                    <span className={overdueNow ? 'due bad-text' : 'due'}>
+                      {inv.status === 'paid'
+                        ? `Paid ${friendlyDate(toEasternDate(inv.paid_at))}`
+                        : `Due ${friendlyDate(inv.due_date)}${overdueNow ? ` · ${daysBetween(inv.due_date, today)}d late` : ''}`}
+                    </span>
+                  </div>
+                  {showSplits && agentDeal && (
+                    <div className="split-line">
+                      {inv.lead_type === 'personal' ? '80/20' : '60/40'} split · {agentLabel(inv.agent_id)} {usd(split.agent)} · Company {usd(split.company)}
+                    </div>
                   )}
-                  {showSplits && <td className="num">{agentDeal ? usd(split.agent) : <span className="muted">—</span>}</td>}
-                  {showSplits && isOwner && <td className="num">{agentDeal ? usd(split.company) : <span className="muted">—</span>}</td>}
-                </tr>
-                {isOpen && (
-                  <tr className="xl-detail"><td colSpan={shown.length + 1}>
-                  <InvoiceDetail
-                    inv={inv}
-                    today={today}
-                    checks={checks}
-                    ready={ready}
-                    attachments={attachments.filter(a => a.invoice_id === inv.id)}
-                    emails={emails.filter(e => e.invoice_id === inv.id)}
-                    apContact={inv.building_id ? apContacts[inv.building_id] : undefined}
-                    busy={busy}
-                    onPatch={patchInvoice}
-                    onSaveAp={saveApContact}
-                    onUpload={upload}
-                    onOpenFile={openFile}
-                    onRemove={removeAttachment}
-                    onRegen={regenPdf}
-                    onSend={sendInvoice}
-                  />
-                  </td></tr>
-                )}
-              </Fragment>
-            )
-          })}
-            </tbody>
-            <tfoot>
-              <tr>
-                <td className="rn" />
-                <td className="client">Total · {visible.length}</td>
-                <td />
-                <td className="num">{usd(sum(visible))}</td>
-                <td colSpan={5}>{visible.filter(i => i.status === 'paid').length ? <span className="ok-text">{usd(visible.filter(i => i.status === 'paid').reduce((s, i) => s + (i.paid_amount ?? i.amount), 0))} received</span> : null}</td>
-                {showSplits && <td />}
-                {showSplits && <td className="num">{usd(agentRows.reduce((s, i) => s + splitOf(i).agent, 0))}</td>}
-                {showSplits && isOwner && <td className="num">{usd(agentRows.reduce((s, i) => s + splitOf(i).company, 0))}</td>}
-              </tr>
-            </tfoot>
-          </table>
+                </button>
+              )
+            })}
           </div>
-          )
-        })()}
+        )}
 
         <div className="xl-foot">
           <span className={`dot ${w9OnFile ? 'ok' : 'bad'}`} />
@@ -727,6 +676,38 @@ export default function InvoicesPage() {
           </label>
         </div>
       </main>
+
+      <div className={`scrim ${openId != null ? 'open' : ''}`} onClick={() => setOpenId(null)} />
+      <aside className={`drawer ${openId != null ? 'open' : ''}`}>
+        {openId != null && (() => {
+          const inv = invoices.find(i => i.id === openId)
+          if (!inv) return null
+          const { checks, ready } = readiness(inv)
+          return (
+            <>
+              <button className="drawer-close" onClick={() => setOpenId(null)} aria-label="Close">×</button>
+              <InvoiceDetail
+                inv={inv}
+                today={today}
+                checks={checks}
+                ready={ready}
+                attachments={attachments.filter(a => a.invoice_id === inv.id)}
+                emails={emails.filter(e => e.invoice_id === inv.id)}
+                apContact={inv.building_id ? apContacts[inv.building_id] : undefined}
+                busy={busy}
+                showAgentTag={isOwner && agentView === 'owner'}
+                onPatch={patchInvoice}
+                onSaveAp={saveApContact}
+                onUpload={upload}
+                onOpenFile={openFile}
+                onRemove={removeAttachment}
+                onRegen={regenPdf}
+                onSend={sendInvoice}
+              />
+            </>
+          )
+        })()}
+      </aside>
 
       {newOpen && (
         <div className="modal-bg" onClick={() => setNewOpen(false)}>
@@ -767,6 +748,7 @@ function InvoiceDetail(props: {
   emails: EmailLog[]
   apContact?: ApContact
   busy: string | null
+  showAgentTag?: boolean
   onPatch: (id: number, patch: Partial<Invoice>, msg: string) => void
   onSaveAp: (inv: Invoice, form: { name: string; email: string; cc: string; phone: string; saveToBuilding: boolean }) => void
   onUpload: (inv: Invoice, file: File, kind: 'broker_reg' | 'other') => void
@@ -789,6 +771,10 @@ function InvoiceDetail(props: {
   const [notes, setNotes] = useState(inv.notes ?? '')
   const [unit, setUnit] = useState(inv.unit_number === 'n/a' ? '' : inv.unit_number)
   const [confirmSend, setConfirmSend] = useState(false)
+  // Collapsed by default — most invoices only need the one next-step action.
+  // "Update every field" still works, it's just a tap away instead of always on screen.
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const [moreOpen, setMoreOpen] = useState(false)
 
   // Every fact on the invoice is editable — small text boxes, save on blur.
   const [tenant, setTenant] = useState(inv.tenant_name)
@@ -803,9 +789,126 @@ function InvoiceDetail(props: {
   const pdf = attachments.find(a => a.kind === 'invoice_pdf')
   const others = attachments.filter(a => a.kind !== 'invoice_pdf')
   const apSuggested = !inv.ap_email && apContact?.ap_email
+  const missing = missingOf(checks)
+  const [dBg, dFg] = STATUS_TONE[inv.status]
 
   return (
-    <div className="detail">
+    <div className="drawer-body">
+      <div className="d-head">
+        <div className="d-avatar" style={avatarStyle(inv.tenant_name)}>{initials(inv.tenant_name)}</div>
+        <div className="d-head-text">
+          <div className="d-name">
+            {inv.tenant_name}
+            {props.showAgentTag && <span className="agent-tag">{agentLabel(inv.agent_id)}</span>}
+          </div>
+          <div className="d-building">{inv.building_name}{inv.unit_number && inv.unit_number !== 'n/a' ? ` #${inv.unit_number}` : ''}</div>
+        </div>
+      </div>
+      <div className="d-amount-row">
+        <div className="d-amount">{usd(inv.amount)}</div>
+        <span className="badge" style={{ background: dBg, color: dFg }}>{STATUS_LABEL[inv.status]}</span>
+      </div>
+
+      {/* One line, one job: what's next on this invoice. */}
+      <div className="next">
+        {inv.status === 'draft' && (
+          <>
+            <div className="next-row">
+              <span className={`chip ${ready ? 'chip-ready' : 'chip-todo'}`}>{ready ? 'Ready to send' : `Missing: ${missing.join(', ')}`}</span>
+            </div>
+            <div className="next-actions">
+              <button className="btn btn-dark btn-send" disabled={!ready} onClick={() => props.onPatch(inv.id, { status: 'with_broker', broker_sent_at: new Date().toISOString() }, `Handed to ${BROKER_NAME}`)}>
+                Hand to {BROKER_NAME}
+              </button>
+              <button className="linkish" disabled={busy === `send-${inv.id}` || !inv.ap_email} onClick={() => setConfirmSend(true)}>
+                {busy === `send-${inv.id}` ? 'Sending…' : 'Send it yourself'}
+              </button>
+              <button className="linkish" onClick={() => props.onPatch(inv.id, { status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 }, 'Marked sent')}>Mark sent</button>
+            </div>
+          </>
+        )}
+
+        {inv.status === 'with_broker' && (
+          <>
+            <div className="next-row">
+              <span className="chip" style={{ background: C.pinkSoft, color: C.pink }}>With {BROKER_NAME} since {shortDate(toEasternDate(inv.broker_sent_at))}</span>
+            </div>
+            <div className="next-actions">
+              <button className="btn btn-dark btn-send" onClick={() => props.onPatch(inv.id, { status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 }, `Marked sent by ${BROKER_NAME}`)}>
+                {BROKER_NAME} sent it
+              </button>
+              <button className="linkish" onClick={() => props.onPatch(inv.id, { status: 'draft', broker_sent_at: null }, 'Moved back to draft')}>Move back to draft</button>
+            </div>
+          </>
+        )}
+
+        {confirmSend && (
+          <div className="confirm-overlay" onClick={() => setConfirmSend(false)}>
+            <div className="confirm-modal" onClick={e => e.stopPropagation()}>
+              <p>Are you sure you want to send this invoice?</p>
+              <div className="confirm-actions">
+                <button className="btn btn-dark" onClick={() => {
+                  setConfirmSend(false)
+                  props.onSend(inv)
+                }}>Yes, send it</button>
+                <button className="btn btn-ghost" onClick={() => setConfirmSend(false)}>Cancel</button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {(inv.status === 'sent' || inv.status === 'acknowledged' || inv.status === 'escalated') && (
+          <>
+            <div className="next-actions">
+              <input id={`eta-${inv.id}`} type="date" value={eta} onChange={e => setEta(e.target.value)} className="fact-input" style={{ width: 150 }} />
+              <button className="btn btn-ghost" onClick={() => props.onPatch(inv.id, { status: 'acknowledged', acknowledged_at: inv.acknowledged_at ?? new Date().toISOString(), payment_eta: eta || null, sequence_paused: true }, 'Logged their response. Follow-ups paused.')}>They responded</button>
+            </div>
+            <div className="next-actions" style={{ marginTop: 8 }}>
+              <input id={`paid-amt-${inv.id}`} inputMode="decimal" value={paidAmount} onChange={e => setPaidAmount(e.target.value)} className="fact-input" style={{ width: 90 }} placeholder="Amount" />
+              <input id={`paid-date-${inv.id}`} type="date" value={paidDate} onChange={e => setPaidDate(e.target.value)} className="fact-input" style={{ width: 150 }} />
+              <button className="btn btn-green" onClick={() => {
+                const amt = Number(paidAmount.replace(/[$,]/g, ''))
+                if (!Number.isFinite(amt) || amt <= 0) return
+                props.onPatch(inv.id, { status: 'paid', paid_amount: amt, paid_at: new Date(`${paidDate}T12:00:00-05:00`).toISOString(), sequence_paused: true }, 'Marked paid. Follow-ups stopped.')
+              }}>Mark paid</button>
+            </div>
+          </>
+        )}
+        {inv.status === 'paid' && (
+          <p className="next-row">Paid {usd(inv.paid_amount ?? inv.amount)} on {shortDate(toEasternDate(inv.paid_at))}.{inv.paid_amount != null && inv.paid_amount < inv.amount ? <span className="bad-text"> Short {usd(inv.amount - inv.paid_amount)}.</span> : null}</p>
+        )}
+      </div>
+
+      <div className="detail-toggles">
+        <button className="linkish" onClick={() => setDetailsOpen(o => !o)}>{detailsOpen ? 'Hide' : 'Edit'} invoice &amp; documents</button>
+        <span className="muted"> · </span>
+        <button className="linkish" onClick={() => setMoreOpen(o => !o)}>{moreOpen ? 'Hide' : 'Show'} notes &amp; history</button>
+      </div>
+
+      {moreOpen && (
+        <div className="panel" style={{ marginBottom: 12 }}>
+          <div className="form">
+            <label>
+              Notes
+              <textarea id={`notes-${inv.id}`} rows={2} value={notes} onChange={e => setNotes(e.target.value)} onBlur={() => notes !== (inv.notes ?? '') && props.onPatch(inv.id, { notes }, 'Note saved')} placeholder="Who you spoke with, what they said" />
+            </label>
+          </div>
+          {(inv.status === 'sent' || inv.status === 'acknowledged' || inv.status === 'escalated') && (
+            <button className="btn btn-ghost" style={{ marginTop: 12 }} onClick={() => props.onPatch(inv.id, { sequence_paused: !inv.sequence_paused }, inv.sequence_paused ? 'Follow-ups resumed' : 'Follow-ups paused')}>
+              {inv.sequence_paused ? 'Resume follow-ups' : 'Pause follow-ups'}
+            </button>
+          )}
+          <h3 style={{ marginTop: 16 }}>Email history</h3>
+          {emails.length === 0
+            ? <p className="hint">No emails logged yet.</p>
+            : <ul className="log">{emails.map(e => <li key={e.id}><span className="mono">#{e.step}</span> {shortDate(toEasternDate(e.sent_at))} · {e.subject}{e.status !== 'sent' ? ` (${e.status})` : ''}</li>)}</ul>}
+          {inv.status !== 'paid' && inv.status !== 'void' && (
+            <button className="linkish danger" style={{ marginTop: 14 }} onClick={() => props.onPatch(inv.id, { status: 'void', sequence_paused: true }, 'Invoice voided')}>Void this invoice</button>
+          )}
+        </div>
+      )}
+
+      {detailsOpen && (
       <div className="detail-grid">
         {/* Facts AP needs */}
         <div className="panel">
@@ -993,89 +1096,8 @@ function InvoiceDetail(props: {
           </form>
         </div>
 
-        {/* Status */}
-        <div className="panel">
-          <h3>Status</h3>
-          {inv.status === 'draft' && (
-            <>
-              <p className="hint">{ready ? `Everything's here. Hand it to ${BROKER_NAME} to email the building.` : `Finish the checklist so ${BROKER_NAME} has the AP email, PDF, W-9, and any broker registration.`}</p>
-              <button className="btn btn-dark btn-send" disabled={!ready} onClick={() => props.onPatch(inv.id, { status: 'with_broker', broker_sent_at: new Date().toISOString() }, `Handed to ${BROKER_NAME}`)}>
-                Handed to {BROKER_NAME}
-              </button>
-              <button className="linkish" style={{ marginTop: 10, display: 'block' }} disabled={busy === `send-${inv.id}` || !inv.ap_email} onClick={() => setConfirmSend(true)}>
-                {busy === `send-${inv.id}` ? 'Sending…' : 'Or email the building yourself now'}
-              </button>
-              <button className="linkish" style={{ marginTop: 8, display: 'block' }} onClick={() => props.onPatch(inv.id, { status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 }, 'Marked sent')}>Already emailed it yourself? Mark sent</button>
-            </>
-          )}
-
-          {inv.status === 'with_broker' && (
-            <>
-              <p className="hint">With {BROKER_NAME} since {shortDate(toEasternDate(inv.broker_sent_at))}. Bill to {inv.ap_email ?? 'no AP email'}{inv.ap_cc_emails?.length ? `, cc ${inv.ap_cc_emails.join(', ')}` : ''}.</p>
-              <button className="btn btn-dark btn-send" onClick={() => props.onPatch(inv.id, { status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 }, `Marked sent by ${BROKER_NAME}`)}>
-                {BROKER_NAME} sent it to the building
-              </button>
-              <button className="linkish" style={{ marginTop: 8 }} onClick={() => props.onPatch(inv.id, { status: 'draft', broker_sent_at: null }, 'Moved back to draft')}>Move back to draft</button>
-            </>
-          )}
-
-          {confirmSend && (
-            <div className="confirm-overlay" onClick={() => setConfirmSend(false)}>
-              <div className="confirm-modal" onClick={e => e.stopPropagation()}>
-                <p>Are you sure you want to send this invoice?</p>
-                <div className="confirm-actions">
-                  <button className="btn btn-dark" onClick={() => {
-                    setConfirmSend(false)
-                    props.onSend(inv)
-                  }}>Yes, send it</button>
-                  <button className="btn btn-ghost" onClick={() => setConfirmSend(false)}>Cancel</button>
-                </div>
-              </div>
-            </div>
-          )}
-          {(inv.status === 'sent' || inv.status === 'acknowledged' || inv.status === 'escalated') && (
-            <>
-              <div className="form">
-                <label>Payment ETA they gave you<input id={`eta-${inv.id}`} type="date" value={eta} onChange={e => setEta(e.target.value)} /></label>
-                <button className="btn btn-ghost" onClick={() => props.onPatch(inv.id, { status: 'acknowledged', acknowledged_at: inv.acknowledged_at ?? new Date().toISOString(), payment_eta: eta || null, sequence_paused: true }, 'Logged their response. Follow-ups paused.')}>They responded</button>
-              </div>
-              <div className="form" style={{ marginTop: 12 }}>
-                <div className="two">
-                  <label>Amount received<input id={`paid-amt-${inv.id}`} inputMode="decimal" value={paidAmount} onChange={e => setPaidAmount(e.target.value)} /></label>
-                  <label>Date received<input id={`paid-date-${inv.id}`} type="date" value={paidDate} onChange={e => setPaidDate(e.target.value)} /></label>
-                </div>
-                <button className="btn btn-green" onClick={() => {
-                  const amt = Number(paidAmount.replace(/[$,]/g, ''))
-                  if (!Number.isFinite(amt) || amt <= 0) return
-                  props.onPatch(inv.id, { status: 'paid', paid_amount: amt, paid_at: new Date(`${paidDate}T12:00:00-05:00`).toISOString(), sequence_paused: true }, 'Marked paid. Follow-ups stopped.')
-                }}>Mark paid</button>
-              </div>
-              <button className="btn btn-ghost" style={{ marginTop: 12 }} onClick={() => props.onPatch(inv.id, { sequence_paused: !inv.sequence_paused }, inv.sequence_paused ? 'Follow-ups resumed' : 'Follow-ups paused')}>
-                {inv.sequence_paused ? 'Resume follow-ups' : 'Pause follow-ups'}
-              </button>
-            </>
-          )}
-          {inv.status === 'paid' && (
-            <p>Paid {usd(inv.paid_amount ?? inv.amount)} on {shortDate(toEasternDate(inv.paid_at))}.{inv.paid_amount != null && inv.paid_amount < inv.amount ? <span className="bad-text"> Short {usd(inv.amount - inv.paid_amount)}.</span> : null}</p>
-          )}
-
-          <div className="form" style={{ marginTop: 14 }}>
-            <label>
-              Notes
-              <textarea id={`notes-${inv.id}`} rows={2} value={notes} onChange={e => setNotes(e.target.value)} onBlur={() => notes !== (inv.notes ?? '') && props.onPatch(inv.id, { notes }, 'Note saved')} placeholder="Who you spoke with, what they said" />
-            </label>
-          </div>
-
-          <h3 style={{ marginTop: 16 }}>Email history</h3>
-          {emails.length === 0
-            ? <p className="hint">No emails logged yet.</p>
-            : <ul className="log">{emails.map(e => <li key={e.id}><span className="mono">#{e.step}</span> {shortDate(toEasternDate(e.sent_at))} · {e.subject}{e.status !== 'sent' ? ` (${e.status})` : ''}</li>)}</ul>}
-
-          {inv.status !== 'paid' && inv.status !== 'void' && (
-            <button className="linkish danger" style={{ marginTop: 14 }} onClick={() => props.onPatch(inv.id, { status: 'void', sequence_paused: true }, 'Invoice voided')}>Void this invoice</button>
-          )}
-        </div>
       </div>
+      )}
     </div>
   )
 }
@@ -1113,35 +1135,51 @@ function Strip({ label, value, note }: { label: string; value: string; note: str
 
 const css = `
 .xl-bar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin-bottom:10px; }
-.xl-tabs { display:flex; gap:2px; overflow-x:auto; border-bottom:1px solid #D4D4D0; margin-bottom:0; }
-.xl-tabs button { background:#F1F1EF; border:1px solid #D4D4D0; border-bottom:none; border-radius:8px 8px 0 0; padding:7px 12px; font:600 12.5px "Inter",sans-serif; color:${C.muted}; cursor:pointer; white-space:nowrap; }
-.xl-tabs button span { color:${C.faint}; font-weight:500; margin-left:3px; }
-.xl-tabs button.on { background:#fff; color:${C.ink}; position:relative; top:1px; }
-.xl-wrap { overflow:auto; max-height:72vh; background:#fff; border:1px solid #D4D4D0; border-top:none; }
-.xl { width:100%; min-width:980px; border-collapse:separate; border-spacing:0; font:400 13px "Inter",sans-serif; font-variant-numeric:tabular-nums; color:${C.text}; }
-.xl th, .xl td { border-right:1px solid #E2E2DE; border-bottom:1px solid #E2E2DE; padding:7px 10px; white-space:nowrap; text-align:left; }
-.xl thead th { position:sticky; top:0; z-index:2; background:#F3F3F0; font-size:12px; font-weight:700; color:#444; }
-.xl .num { text-align:right; }
-.xl .rn { position:sticky; left:0; z-index:1; width:34px; min-width:34px; text-align:center; background:#F3F3F0; color:${C.faint}; font-size:11.5px; }
-.xl thead .rn { z-index:3; }
-.xl .client { position:sticky; left:34px; z-index:1; background:#fff; font-weight:600; border-right:1px solid #CFCFCA; }
-.xl thead .client, .xl thead th:nth-child(2) { left:34px; z-index:3; }
-.xl tbody tr { cursor:pointer; }
-.xl tbody tr:hover td, .xl tbody tr:hover .client { background:#F4F8FF; }
-.xl tbody tr.open td, .xl tbody tr.open .client { background:#EAF1FE; }
-.xl tbody tr.late td:nth-child(7) { background:${C.redSoft}; }
-.xl tfoot td { position:sticky; bottom:0; background:#F3F3F0; font-weight:700; border-top:2px solid #CFCFCA; }
-.xl tfoot .client { background:#F3F3F0; }
-.xl .sort { background:none; border:none; padding:0; font:inherit; color:inherit; cursor:pointer; display:inline-flex; gap:4px; align-items:center; }
-.xl .arrow { font-size:9px; color:${C.muted}; min-width:8px; }
-.xl .badge, .xl .chip { font-size:10.5px; padding:2px 7px; }
-.xl .split-sel { padding:2px 4px; font-size:11.5px; }
-.xl thead th { white-space:normal; line-height:1.25; vertical-align:bottom; }
-.xl .sort { text-align:left; }
-.xl { min-width:900px; }
-.xl td { padding-top:6px; padding-bottom:6px; }
-.xl-detail > td { padding:0 !important; background:${C.bg}; white-space:normal; }
 .xl-foot { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:12px; font-size:12.5px; color:${C.muted}; }
+
+/* Hero numbers — Airbnb-style big figure + small label, no card chrome. */
+.hero-stats { display:flex; gap:40px; flex-wrap:wrap; padding:4px 0 20px; border-bottom:1px solid ${C.border}; margin-bottom:4px; }
+.stat-value { font-size:28px; font-weight:800; letter-spacing:-0.02em; color:${C.ink}; font-variant-numeric:tabular-nums; }
+.stat-label { font-size:13px; color:${C.muted}; margin-top:2px; }
+
+/* Status filter pills. */
+.filters-row { display:flex; flex-wrap:wrap; gap:8px; }
+.pill { border:1px solid ${C.border}; background:#fff; color:${C.text}; padding:8px 14px; border-radius:999px; font:600 13px "Inter",sans-serif; cursor:pointer; white-space:nowrap; transition:background .15s ease, color .15s ease, border-color .15s ease; }
+.pill:hover { border-color:#D0D0D0; }
+.pill .count { color:${C.muted}; font-weight:500; }
+.pill.active { background:${C.ink}; border-color:${C.ink}; color:#fff; }
+.pill.active .count { color:rgba(255,255,255,.7); }
+
+/* Card grid — one invoice, one card. Everything else lives in the drawer. */
+.card-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(280px, 1fr)); gap:14px; }
+.inv-card { display:block; width:100%; text-align:left; font:inherit; color:inherit; background:#fff; border:1px solid ${C.border}; border-radius:16px; padding:18px; cursor:pointer; transition:box-shadow .15s ease, transform .15s ease, border-color .15s ease; }
+.inv-card:hover { box-shadow:0 6px 20px rgba(0,0,0,.08); transform:translateY(-2px); border-color:transparent; }
+.card-top { display:flex; align-items:flex-start; justify-content:space-between; gap:10px; }
+.who { display:flex; align-items:center; gap:12px; min-width:0; }
+.avatar { flex:none; width:38px; height:38px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-weight:700; font-size:13px; }
+.who-text { min-width:0; }
+.who-name { font-size:15px; font-weight:700; color:${C.ink}; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.who-building { font-size:12.5px; color:${C.muted}; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.amount { font-size:15px; font-weight:700; color:${C.ink}; white-space:nowrap; font-variant-numeric:tabular-nums; }
+.card-bottom { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:14px; }
+.due { font-size:12.5px; color:${C.muted}; white-space:nowrap; }
+.split-line { font-size:11.5px; color:${C.muted}; margin-top:10px; padding-top:10px; border-top:1px solid ${C.border}; }
+
+/* Slide-over drawer, replaces the inline expand row. */
+.scrim { position:fixed; inset:0; background:rgba(17,17,17,.35); opacity:0; pointer-events:none; transition:opacity .2s ease; z-index:40; }
+.scrim.open { opacity:1; pointer-events:auto; }
+.drawer { position:fixed; top:0; right:0; bottom:0; width:min(460px, 100vw); background:#fff; box-shadow:-12px 0 32px rgba(0,0,0,.14); transform:translateX(100%); transition:transform .25s ease; z-index:50; overflow-y:auto; }
+.drawer.open { transform:translateX(0); }
+.drawer-close { position:fixed; top:20px; right:calc(min(460px, 100vw) - 56px); width:36px; height:36px; border-radius:50%; border:1px solid ${C.border}; background:#fff; display:flex; align-items:center; justify-content:center; font-size:20px; line-height:1; cursor:pointer; color:${C.ink}; z-index:51; }
+.drawer-close:hover { background:${C.bg}; }
+.drawer-body { padding:76px 28px 40px; }
+.d-head { display:flex; align-items:center; gap:14px; }
+.d-avatar { flex:none; width:48px; height:48px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-weight:700; font-size:16px; }
+.d-name { font-size:18px; font-weight:800; letter-spacing:-0.01em; color:${C.ink}; }
+.d-building { font-size:13px; color:${C.muted}; margin-top:2px; }
+.d-amount-row { display:flex; align-items:center; justify-content:space-between; margin:18px 0 22px; }
+.d-amount { font-size:24px; font-weight:800; letter-spacing:-0.02em; color:${C.ink}; }
+@media (prefers-reduced-motion: reduce){ .scrim, .drawer, .inv-card { transition:none; } }
 .ar-split { display:flex; flex-wrap:wrap; gap:16px; align-items:baseline; background:#fff; border:1px solid ${C.border}; border-radius:12px; padding:10px 14px; margin-bottom:12px; font-size:13px; color:${C.text}; }
 .ar-split strong { font-size:16px; margin-left:4px; }
 .tbl-wrap { overflow-x:auto; background:#fff; border:1px solid ${C.border}; border-radius:14px; }
@@ -1164,8 +1202,8 @@ const css = `
 .pipe .dot { width:7px; height:7px; border-radius:50%; display:inline-block; }
 .agent-tag { margin-left:6px; padding:1px 7px; border-radius:999px; background:#F1F1EF; color:${C.muted}; font-size:10.5px; font-weight:700; vertical-align:2px; }
 .movein-pill { display:inline-flex; margin-left:6px; padding:2px 7px; border-radius:999px; font-size:10.5px; font-weight:700; white-space:nowrap; vertical-align:1px; }
-.facts .fact-input { font:13px "Inter",sans-serif; color:${C.ink}; background:#fff; border:1px solid ${C.border}; border-radius:6px; padding:3px 7px; width:100%; outline:none; }
-.facts .fact-input:focus { border-color:${C.pink}; }
+.fact-input { font:13px "Inter",sans-serif; color:${C.ink}; background:#fff; border:1px solid ${C.border}; border-radius:6px; padding:3px 7px; width:100%; outline:none; }
+.fact-input:focus { border-color:${C.pink}; }
 .facts dd { display:flex; align-items:center; gap:0; flex-wrap:wrap; }
 .facts .bill-to { display:flex; flex-direction:column; gap:4px; width:100%; }
 .ar { background:${C.bg}; color:${C.text}; font-family:"Inter",sans-serif; min-height:100vh; }
@@ -1197,7 +1235,7 @@ body { margin:0; }
 .ar-head p { margin:4px 0 0; font-size:13px; color:${C.muted}; }
 .ar-banner { background:${C.indigoSoft}; color:#3730A3; border-radius:12px; padding:10px 14px; font-size:13px; line-height:1.5; }
 
-.btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; border:none; border-radius:10px; padding:9px 14px; font:600 13px "Inter",sans-serif; cursor:pointer; transition:filter .12s, background .12s; text-decoration:none; white-space:nowrap; }
+.btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; border:none; border-radius:999px; padding:10px 18px; font:600 13px "Inter",sans-serif; cursor:pointer; transition:filter .12s, background .12s; text-decoration:none; white-space:nowrap; }
 .btn:disabled { opacity:.5; cursor:default; }
 .btn:focus-visible, .ar button:focus-visible, .ar input:focus-visible, .ar textarea:focus-visible { outline:2px solid ${C.pink}; outline-offset:2px; }
 .btn-pink { background:${C.pink}; color:#fff; } .btn-pink:hover { filter:brightness(.95); }
@@ -1222,10 +1260,10 @@ body { margin:0; }
 .dot.ok { background:${C.green}; } .dot.bad { background:${C.red}; }
 
 .ar-filters { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
-.ar-search { flex:1 1 240px; min-width:0; background:#fff; border:1px solid ${C.border}; border-radius:10px; padding:9px 14px; font:13.5px "Inter",sans-serif; color:${C.text}; outline:none; }
+.ar-search { flex:1 1 240px; min-width:0; background:#fff; border:1px solid ${C.border}; border-radius:999px; padding:9px 16px; font:13.5px "Inter",sans-serif; color:${C.text}; outline:none; }
 .ar-search:focus { border-color:${C.pink}; }
-.seg { display:flex; background:#fff; border:1px solid ${C.border}; border-radius:10px; overflow-x:auto; max-width:100%; }
-.seg button { background:none; border:none; padding:8px 12px; font:600 12.5px "Inter",sans-serif; color:${C.muted}; cursor:pointer; white-space:nowrap; }
+.seg { display:flex; background:#fff; border:1px solid ${C.border}; border-radius:999px; overflow:hidden; max-width:100%; }
+.seg button { background:none; border:none; padding:8px 14px; font:600 12.5px "Inter",sans-serif; color:${C.muted}; cursor:pointer; white-space:nowrap; }
 .seg button span { color:${C.faint}; font-weight:500; margin-left:2px; }
 .seg button.on { background:${C.ink}; color:#fff; } .seg button.on span { color:#bbb; }
 
@@ -1250,10 +1288,16 @@ body { margin:0; }
   .c-who { grid-area:who; } .c-amt { grid-area:amt; text-align:right; } .c-dates { grid-area:dates; } .c-age { grid-area:age; align-self:end; }
 }
 
-.detail { border-top:1px solid ${C.border}; padding:16px; background:#FCFCFB; }
-.detail-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.next { margin-bottom:10px; }
+.next-row { margin-bottom:8px; }
+.next-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+.next p.next-row { margin:0; font-size:13px; }
+.detail-toggles { margin-bottom:4px; font-size:13px; }
+.detail-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-top:12px; }
 @media (max-width:860px){ .detail-grid { grid-template-columns:1fr; } }
-.panel { background:#fff; border:1px solid ${C.border}; border-radius:12px; padding:14px; min-width:0; }
+/* The drawer is a fixed ~460px panel, not the full page — always stack. */
+.drawer-body .detail-grid, .drawer-body .two { grid-template-columns:1fr; }
+.panel { background:#fff; border:1px solid ${C.border}; border-radius:16px; padding:16px; min-width:0; }
 .panel h3 { font-size:11px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:${C.faint}; margin:0 0 10px; display:flex; align-items:center; gap:8px; }
 .facts { display:grid; grid-template-columns:110px 1fr; gap:6px 10px; margin:0 0 12px; font-size:13px; }
 .facts dt { color:${C.muted}; } .facts dd { margin:0; color:${C.ink}; min-width:0; overflow-wrap:anywhere; }
@@ -1286,7 +1330,7 @@ body { margin:0; }
 .modal-head h2 { font-family:"Archivo",sans-serif; font-size:18px; margin:0; color:${C.ink}; }
 .x { background:none; border:none; font-size:24px; line-height:1; cursor:pointer; color:${C.muted}; }
 .deal-list { display:flex; flex-direction:column; gap:8px; }
-.deal { display:flex; justify-content:space-between; align-items:center; gap:12px; text-align:left; background:#fff; border:1px solid ${C.border}; border-radius:10px; padding:12px; cursor:pointer; font:inherit; color:inherit; }
+.deal { display:flex; justify-content:space-between; align-items:center; gap:12px; text-align:left; background:#fff; border:1px solid ${C.border}; border-radius:14px; padding:12px; cursor:pointer; font:inherit; color:inherit; }
 .deal:hover:not(:disabled) { border-color:${C.pink}; }
 .deal:disabled { opacity:.6; cursor:default; }
 .deal div { display:flex; flex-direction:column; gap:2px; min-width:0; }
