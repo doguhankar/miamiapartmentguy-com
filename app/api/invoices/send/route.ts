@@ -45,7 +45,9 @@ export async function POST(request: NextRequest) {
     .eq('id', invoiceId)
     .maybeSingle()
   if (!inv) return NextResponse.json({ error: 'Invoice not found' }, { status: 404 })
-  if ((inv.agent_id ?? '').toLowerCase() !== email) return NextResponse.json({ error: 'That invoice belongs to another agent' }, { status: 403 })
+  // Agents can act on their own invoices; Don (team lead) can act on everyone's.
+  const TEAM_LEADS = ['doguhankar1@gmail.com', 'don@miamiapartmentguy.com']
+  if ((inv.agent_id ?? '').toLowerCase() !== email && !TEAM_LEADS.includes(email)) return NextResponse.json({ error: 'That invoice belongs to another agent' }, { status: 403 })
   if (!inv.ap_email) return NextResponse.json({ error: 'No AP email on this invoice — add one first' }, { status: 409 })
   if (inv.status !== 'draft') return NextResponse.json({ error: `Invoice already ${inv.status}` }, { status: 409 })
   if (!gmailConfigured()) return NextResponse.json({ error: 'Gmail sending not connected yet' }, { status: 503 })

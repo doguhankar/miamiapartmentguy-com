@@ -29,7 +29,9 @@ export async function POST(request: NextRequest) {
     .eq('id', invoiceId)
     .maybeSingle()
   if (!inv) return NextResponse.json({ error: 'Invoice not found' }, { status: 404 })
-  if ((inv.agent_id ?? '').toLowerCase() !== email) return NextResponse.json({ error: 'That invoice belongs to another agent' }, { status: 403 })
+  // Agents can act on their own invoices; Don (team lead) can act on everyone's.
+  const TEAM_LEADS = ['doguhankar1@gmail.com', 'don@miamiapartmentguy.com']
+  if ((inv.agent_id ?? '').toLowerCase() !== email && !TEAM_LEADS.includes(email)) return NextResponse.json({ error: 'That invoice belongs to another agent' }, { status: 403 })
 
   // Pull latest building address in case it was updated
   const buildingAddress = inv.building_id
