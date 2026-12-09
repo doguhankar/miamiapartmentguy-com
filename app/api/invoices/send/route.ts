@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { sendGmail, gmailConfigured } from '@/lib/gmail-send'
 import { buildInvoicePdf } from '@/lib/invoice-pdf'
+import { buildInvoiceEmail } from '@/lib/invoice-email'
 import { resolveInvoiceAgent, invoicePdfPath, AR_BUCKET } from '@/lib/ar-invoices'
 
 export const runtime = 'nodejs'
@@ -97,24 +98,24 @@ export async function POST(request: NextRequest) {
     }
   }
 
+  // Never send a deal that needs broker registration without it attached.
+  if (inv.broker_reg_required && !brokerRegBuffer) {
+    return NextResponse.json({ error: 'Upload the broker registration before sending this invoice' }, { status: 409 })
+  }
+
   // --- Build email ---
   const tenantName = inv.tenant_name ?? 'Tenant'
   const buildingName = inv.building_name ?? 'Building'
   const invoiceNumber = inv.invoice_number
 
-  const subject = `Invoice – ${tenantName} | ${buildingName} | ${invoiceNumber}`
-
-  const agentTitleLine = agent.license ? `${agent.title} (${agent.license})` : agent.title
-  const bodyText = [
-    `Hello! Please see attached invoice for ${tenantName}, W-9, and Broker Registration Form.`,
-    '',
-    'Please email or call me directly for any further questions or clarification. Thank you!',
-    '',
-    agent.name,
-    agentTitleLine,
-    `C: ${agent.phone}`,
-    agent.email,
-  ].join('\n')
+  const { subject, text: bodyText, html: bodyHtml } = buildInvoiceEmail({
+    tenantName,
+    buildingName,
+    invoiceNumber,
+    dueDate: inv.due_date,
+    hasBrokerReg: !!brokerRegBuffer,
+    agent,
+  })
 
   // Build attachment list
   const attachments: { filename: string; content: Buffer; contentType: string }[] = [
@@ -150,6 +151,7 @@ export async function POST(request: NextRequest) {
       cc: ccList,
       subject,
       text: bodyText,
+      html: bodyHtml,
       attachments,
     })
     messageId = sent.id

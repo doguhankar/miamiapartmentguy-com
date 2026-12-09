@@ -59,6 +59,7 @@ export type GmailMessage = {
   cc?: string[]
   subject: string
   text: string
+  html?: string // optional formatted version; plain text stays as the fallback
   attachments?: GmailAttachment[]
   threadId?: string | null // reply inside an existing thread (Emails 2–5)
   inReplyTo?: string | null // RFC Message-ID of the message being replied to
@@ -77,8 +78,13 @@ export async function sendGmail(msg: GmailMessage): Promise<{ id: string; thread
     `Content-Type: multipart/mixed; boundary="${boundary}"`,
   ].filter(Boolean)
 
+  const textPart = `Content-Type: text/plain; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n${wrap76(Buffer.from(msg.text).toString('base64'))}`
+  const altBoundary = `${boundary}_alt`
+  const bodyPart = msg.html
+    ? `Content-Type: multipart/alternative; boundary="${altBoundary}"\r\n\r\n--${altBoundary}\r\n${textPart}\r\n--${altBoundary}\r\nContent-Type: text/html; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n${wrap76(Buffer.from(msg.html).toString('base64'))}\r\n--${altBoundary}--`
+    : textPart
   const parts = [
-    `--${boundary}\r\nContent-Type: text/plain; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n${wrap76(Buffer.from(msg.text).toString('base64'))}`,
+    `--${boundary}\r\n${bodyPart}`,
     ...(msg.attachments ?? []).map(a =>
       `--${boundary}\r\nContent-Type: ${a.contentType}; name="${a.filename}"\r\nContent-Disposition: attachment; filename="${a.filename}"\r\nContent-Transfer-Encoding: base64\r\n\r\n${wrap76(a.content.toString('base64'))}`
     ),
