@@ -814,6 +814,7 @@ function InvoiceDetail(props: {
   const todo = missing.map(m => STEP[m] ?? m.toLowerCase())
   // After "Email AP" opens Gmail, the main button turns into "Mark sent".
   const [emailed, setEmailed] = useState(false)
+  const [dragOver, setDragOver] = useState(false)
   const [dBg, dFg] = STATUS_TONE[inv.status]
 
   // What would change on Save. Invalid entries are left out here and caught in save().
@@ -968,25 +969,29 @@ function InvoiceDetail(props: {
                 </button>
               )}
             </div>
-            {(inv.broker_reg_required || brokerFile) && (
+            {brokerFile && (
               <div className="doc">
                 <span className="doc-lbl">Broker reg.</span>
-                {brokerFile ? (
-                  <>
-                    <span className="ok-mark">✓</span>
-                    <button className="linkish" onClick={() => props.onOpenFile(brokerFile.storage_path)}>View</button>
-                    <button className="linkish quiet" onClick={() => props.onRemove(brokerFile)}>Remove</button>
-                  </>
-                ) : (
-                  <>
-                    <span className="need">Needed</span>
-                    <label className="linkish pink">
-                      {busy === `up-${inv.id}` ? 'Uploading…' : 'Upload'}
-                      <input type="file" accept="image/*,application/pdf,.pdf,.heic" hidden onChange={e => { const f = e.target.files?.[0]; if (f) props.onUpload(inv, f, 'broker_reg'); e.target.value = '' }} />
-                    </label>
-                    <button className="linkish quiet" onClick={() => act({ broker_reg_required: false })}>not needed for this deal</button>
-                  </>
-                )}
+                <span className="ok-mark">✓</span>
+                <button className="linkish" onClick={() => props.onOpenFile(brokerFile.storage_path)}>View</button>
+                <button className="linkish quiet" onClick={() => props.onRemove(brokerFile)}>Remove</button>
+              </div>
+            )}
+            {inv.broker_reg_required && !brokerFile && (
+              // Broker registrations are signed on paper: snap a photo (phones offer the camera
+              // in this picker) or drag a scan in on desktop.
+              <div>
+                <label
+                  className={`drop ${dragOver ? 'over' : ''} ${busy === `up-${inv.id}` ? 'busy' : ''}`}
+                  onDragOver={e => { e.preventDefault(); setDragOver(true) }}
+                  onDragLeave={() => setDragOver(false)}
+                  onDrop={e => { e.preventDefault(); setDragOver(false); const f = e.dataTransfer.files?.[0]; if (f) props.onUpload(inv, f, 'broker_reg') }}
+                >
+                  <span className="drop-title">{busy === `up-${inv.id}` ? 'Uploading…' : 'Add broker registration'}</span>
+                  <span className="drop-sub">Tap to take a photo or pick a file, or drag a scan here</span>
+                  <input type="file" accept="image/*,application/pdf,.pdf,.heic" hidden onChange={e => { const f = e.target.files?.[0]; if (f) props.onUpload(inv, f, 'broker_reg'); e.target.value = '' }} />
+                </label>
+                <button className="linkish quiet" style={{ marginTop: 6 }} onClick={() => act({ broker_reg_required: false })}>Not needed for this deal</button>
               </div>
             )}
             {otherFiles.map(a => (
@@ -1167,6 +1172,11 @@ const css = `
 .docs { display:flex; flex-direction:column; gap:10px; margin-top:16px; font-size:13px; }
 .doc { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
 .doc-lbl { width:110px; flex:none; color:${C.muted}; }
+.drop { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; text-align:center; padding:18px 14px; border:1.5px dashed ${C.pink}; border-radius:12px; background:${C.pinkSoft}; cursor:pointer; transition:background .15s ease, border-color .15s ease; }
+.drop:hover, .drop.over { background:#FBDCE7; border-style:solid; }
+.drop.busy { opacity:.6; pointer-events:none; }
+.drop-title { font-size:13.5px; font-weight:700; color:${C.pink}; }
+.drop-sub { font-size:12px; color:${C.muted}; }
 .ok-mark { color:${C.green}; font-weight:700; }
 .need { color:${C.pink}; font-weight:600; }
 .linkish.pink { color:${C.pink}; font-weight:600; }
