@@ -1,20 +1,8 @@
 import type { Metadata, Viewport } from 'next'
-import { Gabarito, Inter } from 'next/font/google'
+import { gabarito, inter } from '../fonts'
 import './home.css'
 
-const gabarito = Gabarito({
-  subsets: ['latin'],
-  weight: ['600', '700', '800'],
-  variable: '--font-gabarito',
-  display: 'swap',
-})
 
-const inter = Inter({
-  subsets: ['latin'],
-  weight: ['400', '500', '600'],
-  variable: '--font-inter',
-  display: 'swap',
-})
 
 export const metadata: Metadata = {
   title: 'Miami Apartments for Rent | Free Miami Apartment Finder',

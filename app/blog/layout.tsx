@@ -1,28 +1,10 @@
 import type { Metadata } from 'next'
-import { Gabarito, Inter, JetBrains_Mono } from 'next/font/google'
+import { gabarito, inter, jetbrainsMono } from '../fonts'
 import Link from 'next/link'
 import './blog.css'
 
-const gabarito = Gabarito({
-  subsets: ['latin'],
-  weight: ['600', '700', '800'],
-  variable: '--font-gabarito',
-  display: 'swap',
-})
 
-const inter = Inter({
-  subsets: ['latin'],
-  weight: ['400', '500', '600'],
-  variable: '--font-inter',
-  display: 'swap',
-})
 
-const jetbrainsMono = JetBrains_Mono({
-  subsets: ['latin'],
-  weight: ['500', '600'],
-  variable: '--font-jetbrains-mono',
-  display: 'swap',
-})
 
 export const metadata: Metadata = {
   title: 'Renter Guides | Miami Apartment Guy',
