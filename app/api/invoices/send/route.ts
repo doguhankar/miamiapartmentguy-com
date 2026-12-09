@@ -123,11 +123,11 @@ export async function POST(request: NextRequest) {
     { filename: 'W-9.pdf', content: w9Buffer, contentType: 'application/pdf' },
   ]
   if (brokerRegBuffer) {
-    const isImage = brokerRegFilename.match(/\.(png|jpg|jpeg|gif|webp)$/i)
+    const isImage = brokerRegFilename.match(/\.(png|jpg|jpeg|gif|webp|heic|heif)$/i)
     attachments.push({
       filename: brokerRegFilename,
       content: brokerRegBuffer,
-      contentType: isImage ? `image/${brokerRegFilename.split('.').pop()!.toLowerCase()}` : 'application/pdf',
+      contentType: isImage ? `image/${brokerRegFilename.split('.').pop()!.toLowerCase().replace(/^jpg$/, 'jpeg')}` : 'application/pdf',
     })
   }
 
