@@ -470,6 +470,27 @@ export default function InvoicesPage() {
     setAttachments(prev => prev.filter(a => a.id !== att.id))
   }
 
+  // Sends the invoice from the agent's own Gmail with invoice PDF, W-9 and broker registration attached.
+  const sendInvoice = async (inv: Invoice): Promise<string | null> => {
+    const sb = sbRef.current
+    if (!sb) return 'Not ready yet'
+    const { data: { session } } = await sb.auth.getSession()
+    if (!session?.access_token) return 'Not signed in'
+    try {
+      const res = await fetch('/api/invoices/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
+        body: JSON.stringify({ invoiceId: inv.id }),
+      })
+      const json = await res.json().catch(() => ({}))
+      if (!res.ok) return json.error ?? 'Send failed'
+      await load()
+      return null
+    } catch (e) {
+      return e instanceof Error ? e.message : 'Send failed'
+    }
+  }
+
   const regenPdf = async (inv: Invoice) => {
     const sb = sbRef.current
     if (!sb) return
@@ -706,6 +727,7 @@ export default function InvoicesPage() {
                 onOpenFile={openFile}
                 onRemove={removeAttachment}
                 onRegen={regenPdf}
+                onSend={sendInvoice}
               />
             </>
           )
@@ -766,6 +788,7 @@ function InvoiceDetail(props: {
   onOpenFile: (path: string) => void
   onRemove: (att: Attachment) => void
   onRegen: (inv: Invoice) => void
+  onSend: (inv: Invoice) => Promise<string | null>
 }) {
   const { inv, today, checks, ready, attachments, emails, apContact, busy } = props
 
@@ -865,6 +888,19 @@ function InvoiceDetail(props: {
     setActionError(null)
     const err = await props.onPatch(inv.id, patch)
     if (err) setActionError(err)
+  }
+
+  const [sending, setSending] = useState(false)
+  const [sendFailed, setSendFailed] = useState(false)
+  const sendNow = async () => {
+    const to = ap.email.trim()
+    if (!confirm(`Send this invoice to ${to}? It goes from ${workEmail(inv.agent_id)} with the invoice, W-9${inv.broker_reg_required ? ' and broker registration' : ''} attached.`)) return
+    setActionError(null)
+    setSendFailed(false)
+    setSending(true)
+    const err = await props.onSend(inv)
+    setSending(false)
+    if (err) { setSendFailed(true); setActionError(err) }
   }
 
   const apEmailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ap.email.trim())
@@ -1062,8 +1098,11 @@ function InvoiceDetail(props: {
         {(dirty || saving) && (
           <button className="btn btn-ghost btn-save" disabled={saving} onClick={save}>{saving ? 'Saving…' : 'Save'}</button>
         )}
-        {inv.status === 'draft' && ready && !emailed && apEmailValid && (
-          <a className="btn btn-dark" href={mailto} onClick={() => setEmailed(true)}>Email AP</a>
+        {inv.status === 'draft' && ready && apEmailValid && !dirty && !emailed && (
+          <>
+            <a className="linkish quiet" href={mailto} onClick={() => setEmailed(true)}>Write it in Gmail instead</a>
+            <button className="btn btn-dark" disabled={sending} onClick={sendNow}>{sending ? 'Sending…' : 'Send to AP'}</button>
+          </>
         )}
         {inv.status === 'draft' && ready && emailed && (
           <>
