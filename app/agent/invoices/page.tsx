@@ -875,7 +875,8 @@ function InvoiceDetail(props: {
     invoiceNumber: inv.invoice_number,
     dueDate: inv.due_date,
     hasBrokerReg: !!brokerFile,
-    agent: INVOICE_AGENTS[inv.agent_id.toLowerCase()] ?? { name: agentLabel(inv.agent_id), title: 'Real Estate Associate', phone: '', email: inv.agent_id },
+    // Signed by whoever is sending it; the deal's agent is already on the PDF.
+    agent: INVOICE_AGENTS[(props.viewerEmail ?? '').toLowerCase()] ?? INVOICE_AGENTS[inv.agent_id.toLowerCase()] ?? { name: agentLabel(inv.agent_id), title: 'Real Estate Associate', phone: '', email: inv.agent_id },
   })
   // Keep the team in the loop: whoever opens the email, the invoice's agent and Don
   // (team lead) are CC'd unless they're the one sending it.
