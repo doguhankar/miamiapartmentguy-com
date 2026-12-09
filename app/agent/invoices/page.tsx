@@ -894,7 +894,7 @@ function InvoiceDetail(props: {
   const [sendFailed, setSendFailed] = useState(false)
   const sendNow = async () => {
     const to = ap.email.trim()
-    if (!confirm(`Send this invoice to ${to}? It goes from ${workEmail(inv.agent_id)} with the invoice, W-9${inv.broker_reg_required ? ' and broker registration' : ''} attached.`)) return
+    if (!confirm(`Send this invoice to ${to}? It goes from ${workEmail(props.viewerEmail ?? inv.agent_id)} with the invoice, W-9${inv.broker_reg_required ? ' and broker registration' : ''} attached.`)) return
     setActionError(null)
     setSendFailed(false)
     setSending(true)

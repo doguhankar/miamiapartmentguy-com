@@ -3,6 +3,7 @@ import { createAdminClient } from '@/lib/supabase/admin'
 import { sendGmail, gmailConfigured } from '@/lib/gmail-send'
 import { buildInvoicePdf } from '@/lib/invoice-pdf'
 import { buildInvoiceEmail } from '@/lib/invoice-email'
+import { INVOICE_AGENTS } from '@/lib/invoice-agents'
 import { resolveInvoiceAgent, invoicePdfPath, AR_BUCKET } from '@/lib/ar-invoices'
 
 export const runtime = 'nodejs'
@@ -54,6 +55,9 @@ export async function POST(request: NextRequest) {
 
   // --- Agent ---
   const agent = await resolveInvoiceAgent(admin, inv.agent_id)
+  // The email is sent by whoever clicked Send (Don on Seb's deal goes out from don@);
+  // the invoice PDF keeps the deal owner's details.
+  const senderAgent = INVOICE_AGENTS[email] ?? agent
 
   // --- Build / fetch PDF ---
   // Always regenerate from current DB data so we send the freshest PDF
@@ -116,7 +120,7 @@ export async function POST(request: NextRequest) {
     invoiceNumber,
     dueDate: inv.due_date,
     hasBrokerReg: !!brokerRegBuffer,
-    agent,
+    agent: senderAgent,
   })
 
   // Build attachment list
@@ -134,11 +138,13 @@ export async function POST(request: NextRequest) {
   }
 
   const toList = [inv.ap_email as string]
-  // Don (team lead) is CC'd on every invoice another agent sends
+  // CC the deal owner and Don, minus whoever is sending.
   const TEAM_LEAD_CC = 'don@miamiapartmentguy.com'
+  const sender = senderAgent.email.toLowerCase()
   const ccList: string[] = Array.isArray(inv.ap_cc_emails) ? [...(inv.ap_cc_emails as string[])] : []
-  const sender = agent.email.toLowerCase()
-  if (sender !== TEAM_LEAD_CC && !ccList.some(e => e.toLowerCase() === TEAM_LEAD_CC)) ccList.push(TEAM_LEAD_CC)
+  for (const extra of [agent.email.toLowerCase(), TEAM_LEAD_CC]) {
+    if (extra && extra !== sender && !ccList.some(e => e.toLowerCase() === extra)) ccList.push(extra)
+  }
 
   // --- Send from the agent's own Gmail so it lands in Sent and threads with replies ---
   let messageId: string | null = null
@@ -147,8 +153,8 @@ export async function POST(request: NextRequest) {
 
   try {
     const sent = await sendGmail({
-      fromName: agent.name,
-      fromEmail: agent.email.toLowerCase(),
+      fromName: senderAgent.name,
+      fromEmail: sender,
       to: toList,
       cc: ccList,
       subject,
