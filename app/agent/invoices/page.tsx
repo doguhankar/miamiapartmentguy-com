@@ -5,6 +5,8 @@ export const dynamic = 'force-dynamic'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { addDays } from '@/lib/ar-invoices'
+import { buildInvoiceEmail } from '@/lib/invoice-email'
+import { INVOICE_AGENTS } from '@/lib/invoice-agents'
 
 // ── /agent/invoices — Accounts Receivable ─────────────────────────────────────
 // Every agent sees only their own invoices (enforced by Supabase RLS on agent_id).
@@ -197,24 +199,6 @@ const TONE: Record<'green' | 'amber' | 'red' | 'gray', [string, string]> = {
   amber: [C.amberSoft, C.amber],
   red: [C.redSoft, C.red],
   gray: ['#F1F1EF', C.faint],
-}
-
-// Subject + body for the "do it yourself in Gmail" path — mirrors the tone of the
-// automated /api/invoices/send email so a manually-sent one reads the same way.
-function buildApEmailText(inv: Invoice) {
-  const unit = inv.unit_number && inv.unit_number !== 'n/a' ? ` #${inv.unit_number}` : ''
-  const subject = `Invoice – ${inv.tenant_name} | ${inv.building_name} | ${inv.invoice_number}`
-  const body = [
-    `Hi,`,
-    ``,
-    `Please see the attached invoice for ${inv.tenant_name} at ${inv.building_name}${unit}. W-9 is attached as well.`,
-    ``,
-    `Let me know if you need anything else — thank you!`,
-    ``,
-    agentLabel(inv.agent_id),
-    `Miami Apartment Guy`,
-  ].join('\n')
-  return { subject, body }
 }
 
 export default function InvoicesPage() {
@@ -881,7 +865,15 @@ function InvoiceDetail(props: {
   }
 
   const apEmailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ap.email.trim())
-  const tmpl = buildApEmailText(inv)
+  // Same message as auto-send, as plain text (a Gmail draft opened from a link can't carry bold).
+  const tmpl = buildInvoiceEmail({
+    tenantName: inv.tenant_name,
+    buildingName: inv.building_name,
+    invoiceNumber: inv.invoice_number,
+    dueDate: inv.due_date,
+    hasBrokerReg: !!brokerFile,
+    agent: INVOICE_AGENTS[inv.agent_id.toLowerCase()] ?? { name: agentLabel(inv.agent_id), title: 'Real Estate Associate', phone: '', email: inv.agent_id },
+  })
   // Keep the team in the loop: whoever opens the email, the invoice's agent and Don
   // (team lead) are CC'd unless they're the one sending it.
   const DON_WORK = 'don@miamiapartmentguy.com'
@@ -889,7 +881,7 @@ function InvoiceDetail(props: {
   const viewer = workEmail(props.viewerEmail ?? '')
   const teamCc = [workEmail(inv.agent_id), DON_WORK].filter(e => e && e !== viewer)
   const allCc = [...new Set([...ccList(ap.cc), ...teamCc])]
-  const mailto = `mailto:${ap.email.trim()}${allCc.length ? `?cc=${encodeURIComponent(allCc.join(','))}&` : '?'}subject=${encodeURIComponent(tmpl.subject)}&body=${encodeURIComponent(tmpl.body)}`
+  const mailto = `mailto:${ap.email.trim()}${allCc.length ? `?cc=${encodeURIComponent(allCc.join(','))}&` : '?'}subject=${encodeURIComponent(tmpl.subject)}&body=${encodeURIComponent(tmpl.text)}`
 
   return (
     <div className="drawer-body" onChangeCapture={() => setTouched(true)}>

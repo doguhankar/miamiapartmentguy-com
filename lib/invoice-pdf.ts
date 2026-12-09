@@ -1,16 +1,13 @@
 import { PDFDocument, StandardFonts, rgb, type PDFFont, type PDFPage } from 'pdf-lib'
+import type { InvoiceAgent } from '@/lib/invoice-agents'
+
+// Agent details live in invoice-agents.ts so the browser can use them without pulling in pdf-lib.
+export { INVOICE_AGENTS, INVOICE_AGENT, type InvoiceAgent } from '@/lib/invoice-agents'
 
 // Matches the MAG invoice template (Kaylin Mally / Flow Wynwood, Nov 2026).
 // Bank details come from server env vars so they never live in this public repo:
 //   INVOICE_BANK_NAME, INVOICE_ACCOUNT_NAME, INVOICE_ACH_ROUTING, INVOICE_WIRE_ABA, INVOICE_ACCOUNT_NUMBER
 
-export type InvoiceAgent = {
-  name: string
-  title: string
-  license?: string | null
-  phone: string
-  email: string
-}
 
 export type InvoiceData = {
   invoiceNumber: string
@@ -34,28 +31,6 @@ export const BROKERAGE = {
   oneLine: '848 Brickell Ave Ste 620, Miami FL 33131',
 }
 
-// Known agents, keyed by the email they sign in to /agent with.
-// Anyone else on the allowlist falls back to their allowlist name/phone/email.
-const DON: InvoiceAgent = {
-  name: 'Doguhan Karahan',
-  title: 'Real Estate Associate / Team Lead',
-  license: 'SL3581300',
-  phone: '+1 (407) 765-7306',
-  email: 'Don@MiamiApartmentGuy.com',
-}
-const SEB: InvoiceAgent = {
-  name: 'Sebastian Shajari',
-  title: 'Real Estate Associate',
-  license: 'SL3620257',
-  phone: '+1 (949) 346-6945',
-  email: 'seb@miamiapartmentguy.com',
-}
-export const INVOICE_AGENTS: Record<string, InvoiceAgent> = {
-  'doguhankar1@gmail.com': DON, // Don's /agent login
-  'don@miamiapartmentguy.com': DON,
-  'seb@miamiapartmentguy.com': SEB,
-}
-export const INVOICE_AGENT = DON
 
 export const usd = (value: number) => value.toLocaleString('en-US', { style: 'currency', currency: 'USD' })
 
