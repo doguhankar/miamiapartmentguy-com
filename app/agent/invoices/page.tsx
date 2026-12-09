@@ -789,7 +789,6 @@ function InvoiceDetail(props: {
   const [notes, setNotes] = useState(inv.notes ?? '')
   const [unit, setUnit] = useState(inv.unit_number === 'n/a' ? '' : inv.unit_number)
   const [confirmSend, setConfirmSend] = useState(false)
-  const [copiedKit, setCopiedKit] = useState(false)
   // Collapsed by default — most invoices only need the one next-step action.
   // "Update every field" still works, it's just a tap away instead of always on screen.
   const [detailsOpen, setDetailsOpen] = useState(false)
@@ -861,32 +860,6 @@ function InvoiceDetail(props: {
           </>
         )}
 
-        {inv.ap_email && (inv.status === 'draft' || inv.status === 'with_broker') && (
-          <div className="send-kit">
-            <p className="hint" style={{ margin: '2px 0 6px' }}>Or send it yourself, from your own Gmail:</p>
-            <div className="next-actions">
-              <a
-                className="btn btn-ghost"
-                href={`mailto:${inv.ap_email}${inv.ap_cc_emails?.length ? `?cc=${encodeURIComponent(inv.ap_cc_emails.join(','))}&` : '?'}subject=${encodeURIComponent(buildApEmailText(inv).subject)}&body=${encodeURIComponent(buildApEmailText(inv).body)}`}
-              >
-                Open Gmail
-              </a>
-              {pdf && <button className="linkish" onClick={() => props.onOpenFile(pdf.storage_path)}>Save invoice PDF</button>}
-              <button className="linkish" onClick={() => props.onOpenFile(W9_PATH)}>Save W-9</button>
-              <button
-                className="linkish"
-                onClick={() => {
-                  navigator.clipboard?.writeText(buildApEmailText(inv).body).then(() => {
-                    setCopiedKit(true)
-                    setTimeout(() => setCopiedKit(false), 2000)
-                  }).catch(() => {})
-                }}
-              >
-                {copiedKit ? 'Copied ✓' : 'Copy email text'}
-              </button>
-            </div>
-          </div>
-        )}
 
         {confirmSend && (
           <div className="confirm-overlay" onClick={() => setConfirmSend(false)}>
@@ -1138,7 +1111,17 @@ function InvoiceDetail(props: {
                 Save as {inv.building_name}'s AP contact for future invoices
               </label>
             )}
-            <button className="btn btn-dark" type="submit" disabled={busy === `ap-${inv.id}`}>{busy === `ap-${inv.id}` ? 'Saving…' : 'Save AP contact'}</button>
+            <div className="ap-actions" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button className="btn btn-dark" type="submit" disabled={busy === `ap-${inv.id}`}>{busy === `ap-${inv.id}` ? 'Saving…' : 'Save AP contact'}</button>
+              {ap.email && (
+                <a
+                  className="btn btn-ghost"
+                  href={`mailto:${ap.email}${ap.cc ? `?cc=${encodeURIComponent(ap.cc)}&` : '?'}subject=${encodeURIComponent(buildApEmailText(inv).subject)}&body=${encodeURIComponent(buildApEmailText(inv).body)}`}
+                >
+                  Get template for email
+                </a>
+              )}
+            </div>
           </form>
         </div>
 
@@ -1337,7 +1320,6 @@ body { margin:0; }
 .next { margin-bottom:10px; }
 .next-row { margin-bottom:8px; }
 .next-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
-.send-kit { margin-top:10px; padding-top:10px; border-top:1px dashed ${C.border}; }
 .next p.next-row { margin:0; font-size:13px; }
 .detail-toggles { margin-bottom:4px; font-size:13px; }
 .detail-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; margin-top:12px; }
