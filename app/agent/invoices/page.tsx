@@ -199,6 +199,24 @@ const TONE: Record<'green' | 'amber' | 'red' | 'gray', [string, string]> = {
   gray: ['#F1F1EF', C.faint],
 }
 
+// Subject + body for the "do it yourself in Gmail" path — mirrors the tone of the
+// automated /api/invoices/send email so a manually-sent one reads the same way.
+function buildApEmailText(inv: Invoice) {
+  const unit = inv.unit_number && inv.unit_number !== 'n/a' ? ` #${inv.unit_number}` : ''
+  const subject = `Invoice – ${inv.tenant_name} | ${inv.building_name} | ${inv.invoice_number}`
+  const body = [
+    `Hi,`,
+    ``,
+    `Please see the attached invoice for ${inv.tenant_name} at ${inv.building_name}${unit}. W-9 is attached as well.`,
+    ``,
+    `Let me know if you need anything else — thank you!`,
+    ``,
+    agentLabel(inv.agent_id),
+    `Miami Apartment Guy`,
+  ].join('\n')
+  return { subject, body }
+}
+
 export default function InvoicesPage() {
   const [authStatus, setAuthStatus] = useState<AuthStatus>('loading')
   const [user, setUser] = useState<{ email: string; name: string } | null>(null)
@@ -842,6 +860,7 @@ function InvoiceDetail(props: {
           </>
         )}
 
+
         {confirmSend && (
           <div className="confirm-overlay" onClick={() => setConfirmSend(false)}>
             <div className="confirm-modal" onClick={e => e.stopPropagation()}>
@@ -1092,7 +1111,17 @@ function InvoiceDetail(props: {
                 Save as {inv.building_name}'s AP contact for future invoices
               </label>
             )}
-            <button className="btn btn-dark" type="submit" disabled={busy === `ap-${inv.id}`}>{busy === `ap-${inv.id}` ? 'Saving…' : 'Save AP contact'}</button>
+            <div className="ap-actions" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button className="btn btn-dark" type="submit" disabled={busy === `ap-${inv.id}`}>{busy === `ap-${inv.id}` ? 'Saving…' : 'Save AP contact'}</button>
+              {ap.email && (
+                <a
+                  className="btn btn-ghost"
+                  href={`mailto:${ap.email}${ap.cc ? `?cc=${encodeURIComponent(ap.cc)}&` : '?'}subject=${encodeURIComponent(buildApEmailText(inv).subject)}&body=${encodeURIComponent(buildApEmailText(inv).body)}`}
+                >
+                  Get template for email
+                </a>
+              )}
+            </div>
           </form>
         </div>
 
