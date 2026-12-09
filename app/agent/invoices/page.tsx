@@ -815,8 +815,19 @@ function InvoiceDetail(props: {
   const [actionError, setActionError] = useState<string | null>(null)
 
   const pdf = attachments.find(a => a.kind === 'invoice_pdf')
-  const others = attachments.filter(a => a.kind !== 'invoice_pdf')
+  const brokerFile = attachments.find(a => a.kind === 'broker_reg')
+  const otherFiles = attachments.filter(a => a.kind === 'other')
   const missing = missingOf(checks)
+  // Plain-English "what's left" for the bottom bar, replacing the old checklist.
+  const STEP: Record<string, string> = {
+    'AP email': 'add the AP email',
+    'Invoice PDF': inv.pdf_stale ? 'regenerate the invoice PDF' : 'make the invoice PDF',
+    'W-9': 'upload your W-9',
+    'Broker registration': 'upload the broker registration',
+  }
+  const todo = missing.map(m => STEP[m] ?? m.toLowerCase())
+  // After "Email AP" opens Gmail, the main button turns into "Mark sent".
+  const [emailed, setEmailed] = useState(false)
   const [dBg, dFg] = STATUS_TONE[inv.status]
 
   // What would change on Save. Invalid entries are left out here and caught in save().
@@ -888,9 +899,6 @@ function InvoiceDetail(props: {
         <div className="d-amount">{usd(inv.amount)}</div>
         <div className="d-status">
           <span className="badge" style={{ background: dBg, color: dFg }}>{STATUS_LABEL[inv.status]}</span>
-          {inv.status === 'draft' && (
-            <button className="btn btn-ghost btn-sm" onClick={() => act({ status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 })}>Mark sent</button>
-          )}
           {inv.status === 'with_broker' && (
             <>
               <button className="btn btn-ghost btn-sm" onClick={() => act({ status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 })}>{BROKER_NAME} sent it</button>
@@ -946,13 +954,48 @@ function InvoiceDetail(props: {
             <dt>Invoice date</dt><dd><input className="fact-input" type="date" style={{ width: 150 }} value={invoiceDate} onChange={e => setInvoiceDate(e.target.value)} /></dd>
             <dt>Due</dt><dd><input className="fact-input" type="date" style={{ width: 150 }} value={dueDate} onChange={e => setDueDate(e.target.value)} /></dd>
           </dl>
-          {pdf && inv.pdf_stale && <p className="hint bad-text">Details changed since this PDF was made. Regenerate it before sending.</p>}
-          {pdf && (
-            <div className="row-gap">
-              <button className="btn btn-ghost btn-sm" onClick={() => props.onOpenFile(pdf.storage_path)}>View invoice PDF</button>
-              <button className={`btn btn-sm ${inv.pdf_stale ? 'btn-dark' : 'btn-ghost'}`} disabled={busy === `regen-${inv.id}`} onClick={() => props.onRegen(inv)}>{busy === `regen-${inv.id}` ? 'Regenerating…' : 'Regenerate PDF'}</button>
+          <div className="docs">
+            <div className="doc">
+              <span className="doc-lbl">Invoice PDF</span>
+              {pdf && !inv.pdf_stale && <span className="ok-mark">✓</span>}
+              {pdf && inv.pdf_stale && <span className="need">Out of date</span>}
+              {!pdf && <span className="need">Not made yet</span>}
+              {pdf && <button className="linkish" onClick={() => props.onOpenFile(pdf.storage_path)}>View</button>}
+              {(!pdf || inv.pdf_stale) && (
+                <button className="linkish pink" disabled={busy === `regen-${inv.id}`} onClick={() => props.onRegen(inv)}>
+                  {busy === `regen-${inv.id}` ? 'Working…' : pdf ? 'Regenerate' : 'Make PDF'}
+                </button>
+              )}
             </div>
-          )}
+            {(inv.broker_reg_required || brokerFile) && (
+              <div className="doc">
+                <span className="doc-lbl">Broker reg.</span>
+                {brokerFile ? (
+                  <>
+                    <span className="ok-mark">✓</span>
+                    <button className="linkish" onClick={() => props.onOpenFile(brokerFile.storage_path)}>View</button>
+                    <button className="linkish quiet" onClick={() => props.onRemove(brokerFile)}>Remove</button>
+                  </>
+                ) : (
+                  <>
+                    <span className="need">Needed</span>
+                    <label className="linkish pink">
+                      {busy === `up-${inv.id}` ? 'Uploading…' : 'Upload'}
+                      <input type="file" accept="image/*,application/pdf,.pdf,.heic" hidden onChange={e => { const f = e.target.files?.[0]; if (f) props.onUpload(inv, f, 'broker_reg'); e.target.value = '' }} />
+                    </label>
+                    <button className="linkish quiet" onClick={() => act({ broker_reg_required: false })}>not needed for this deal</button>
+                  </>
+                )}
+              </div>
+            )}
+            {otherFiles.map(a => (
+              <div className="doc" key={a.id}>
+                <span className="doc-lbl">File</span>
+                <button className="linkish" onClick={() => props.onOpenFile(a.storage_path)}>{a.file_name}</button>
+                <button className="linkish quiet" onClick={() => props.onRemove(a)}>Remove</button>
+              </div>
+            ))}
+          </div>
         </section>
 
         <section>
@@ -976,42 +1019,6 @@ function InvoiceDetail(props: {
       </div>
 
       <section className="d-sec">
-        <h3 className="d-h">Checklist &amp; documents <span className={`chip ${ready ? 'chip-ready' : 'chip-todo'}`}>{ready ? 'Ready to send' : `Missing: ${missing.join(', ')}`}</span></h3>
-        <ul className="checks checks-row">
-          {checks.map(c => (
-            <li key={c.label} className={c.ok ? 'ok' : 'bad'}>
-              <span className="tick">{c.ok ? '✓' : '•'}</span>
-              {c.label}{c.na ? <span className="muted"> · not required</span> : null}
-            </li>
-          ))}
-        </ul>
-        <label className="toggle">
-          <input type="checkbox" checked={inv.broker_reg_required} onChange={e => act({ broker_reg_required: e.target.checked })} />
-          Broker registration required for this deal
-        </label>
-        {others.length > 0 && (
-          <div className="uploads">
-            {others.map(a => (
-              <div key={a.id} className="file">
-                <button className="linkish" onClick={() => props.onOpenFile(a.storage_path)}>{a.kind === 'broker_reg' ? 'Broker registration' : a.file_name}</button>
-                <button className="linkish danger" onClick={() => props.onRemove(a)}>Remove</button>
-              </div>
-            ))}
-          </div>
-        )}
-        <div className="row-gap" style={{ marginTop: 10 }}>
-          <label className="btn btn-ghost btn-sm">
-            {busy === `up-${inv.id}` ? 'Uploading…' : '+ Broker registration'}
-            <input type="file" accept="image/*,application/pdf,.pdf,.heic" hidden onChange={e => { const f = e.target.files?.[0]; if (f) props.onUpload(inv, f, 'broker_reg'); e.target.value = '' }} />
-          </label>
-          <label className="btn btn-ghost btn-sm">
-            + Other file
-            <input type="file" accept="image/*,application/pdf,.pdf,.heic" hidden onChange={e => { const f = e.target.files?.[0]; if (f) props.onUpload(inv, f, 'other'); e.target.value = '' }} />
-          </label>
-        </div>
-      </section>
-
-      <section className="d-sec">
         <h3 className="d-h">Notes</h3>
         <textarea className="notes-area" rows={3} value={notes} onChange={e => setNotes(e.target.value)} placeholder="Who you spoke with, what they said" />
       </section>
@@ -1028,18 +1035,38 @@ function InvoiceDetail(props: {
         )}
       </section>
 
-      {inv.status !== 'paid' && inv.status !== 'void' && (
-        <section className="d-sec">
-          <button className="linkish danger" onClick={() => { if (confirm('Void this invoice? It stops all follow-ups.')) act({ status: 'void', sequence_paused: true }) }}>Void this invoice</button>
-        </section>
-      )}
+      <div className="foot-links">
+        <label className="linkish quiet">
+          {busy === `up-${inv.id}` ? 'Uploading…' : '+ Attach other file'}
+          <input type="file" accept="image/*,application/pdf,.pdf,.heic" hidden onChange={e => { const f = e.target.files?.[0]; if (f) props.onUpload(inv, f, 'other'); e.target.value = '' }} />
+        </label>
+        {!inv.broker_reg_required && !brokerFile && (
+          <button className="linkish quiet" onClick={() => act({ broker_reg_required: true })}>+ Needs broker registration</button>
+        )}
+        {inv.status !== 'paid' && inv.status !== 'void' && (
+          <button className="linkish quiet danger" onClick={() => { if (confirm('Void this invoice? It stops all follow-ups.')) act({ status: 'void', sequence_paused: true }) }}>Void invoice</button>
+        )}
+      </div>
 
       <div className="save-bar">
-        {saveError
-          ? <span className="inline-error" role="alert">{saveError}</span>
-          : <span className={`saved-note ${savedFlash ? 'show' : ''}`} role="status">{savedFlash ? 'Saved' : ''}</span>}
-        {apEmailValid && <a className="btn btn-ghost" href={mailto}>Get template for email</a>}
-        <button className="btn btn-dark btn-save" disabled={!dirty || saving} onClick={save}>{saving ? 'Saving…' : 'Save'}</button>
+        {saveError ? <span className="bar-msg bad" role="alert">{saveError}</span>
+          : savedFlash ? <span className="bar-msg good" role="status">Saved</span>
+          : dirty ? <span className="bar-msg">Unsaved changes</span>
+          : inv.status === 'draft' && !ready ? <span className="bar-msg todo">To send this, {todo.join(' and ')}.</span>
+          : inv.status === 'draft' && emailed ? <span className="bar-msg">Sent it from Gmail?</span>
+          : <span className="bar-msg" />}
+        {(dirty || saving) && (
+          <button className="btn btn-ghost btn-save" disabled={saving} onClick={save}>{saving ? 'Saving…' : 'Save'}</button>
+        )}
+        {inv.status === 'draft' && ready && !emailed && apEmailValid && (
+          <a className="btn btn-dark" href={mailto} onClick={() => setEmailed(true)}>Email AP</a>
+        )}
+        {inv.status === 'draft' && ready && emailed && (
+          <>
+            <a className="linkish quiet" href={mailto}>Open Gmail again</a>
+            <button className="btn btn-dark" onClick={() => act({ status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 })}>Mark sent</button>
+          </>
+        )}
       </div>
     </div>
   )
@@ -1134,7 +1161,18 @@ const css = `
 .notes-area { width:100%; font:13px "Inter",sans-serif; padding:10px 12px; border:1px solid ${C.border}; border-radius:10px; resize:vertical; color:${C.text}; }
 .notes-area:focus { outline:none; border-color:${C.pink}; }
 .save-bar { position:sticky; bottom:0; display:flex; align-items:center; justify-content:flex-end; gap:10px; flex-wrap:wrap; margin:26px -32px 0; padding:14px 32px calc(14px + env(safe-area-inset-bottom,0px)); background:#fff; border-top:1px solid ${C.border}; }
-.save-bar .inline-error, .save-bar .saved-note { margin:0 auto 0 0; }
+.bar-msg { margin-right:auto; font-size:13px; font-weight:600; color:${C.muted}; }
+.bar-msg.todo { color:${C.pink}; } .bar-msg.good { color:${C.green}; } .bar-msg.bad { color:${C.red}; }
+.docs { display:flex; flex-direction:column; gap:10px; margin-top:16px; font-size:13px; }
+.doc { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.doc-lbl { width:110px; flex:none; color:${C.muted}; }
+.ok-mark { color:${C.green}; font-weight:700; }
+.need { color:${C.pink}; font-weight:600; }
+.linkish.pink { color:${C.pink}; font-weight:600; }
+.linkish.quiet { color:${C.muted}; font-size:12.5px; }
+.linkish.quiet.danger { color:${C.red}; }
+label.linkish { display:inline; }
+.foot-links { display:flex; flex-wrap:wrap; gap:18px; margin-top:24px; padding-top:18px; border-top:1px solid ${C.border}; }
 .saved-note { font-size:12.5px; font-weight:600; color:${C.green}; opacity:0; transition:opacity .2s ease; }
 .saved-note.show { opacity:1; }
 .btn-save { min-width:96px; }
