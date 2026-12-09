@@ -712,6 +712,7 @@ export default function InvoicesPage() {
                 apContact={inv.building_id ? apContacts[inv.building_id] : undefined}
                 busy={busy}
                 showAgentTag={isOwner && agentView === 'owner'}
+                viewerEmail={user?.email}
                 onPatch={patchInvoice}
                 onSaveAll={saveDetail}
                 onDirtyChange={onDirtyChange}
@@ -771,6 +772,7 @@ function InvoiceDetail(props: {
   apContact?: ApContact
   busy: string | null
   showAgentTag?: boolean
+  viewerEmail?: string
   onPatch: (id: number, patch: Partial<Invoice>) => Promise<string | null>
   onSaveAll: (inv: Invoice, patch: Partial<Invoice>, ap: ApForm | null) => Promise<string | null>
   onDirtyChange: (dirty: boolean) => void
@@ -880,7 +882,14 @@ function InvoiceDetail(props: {
 
   const apEmailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ap.email.trim())
   const tmpl = buildApEmailText(inv)
-  const mailto = `mailto:${ap.email.trim()}${ap.cc.trim() ? `?cc=${encodeURIComponent(ccList(ap.cc).join(','))}&` : '?'}subject=${encodeURIComponent(tmpl.subject)}&body=${encodeURIComponent(tmpl.body)}`
+  // Keep the team in the loop: whoever opens the email, the invoice's agent and Don
+  // (team lead) are CC'd unless they're the one sending it.
+  const DON_WORK = 'don@miamiapartmentguy.com'
+  const workEmail = (e: string) => (e.toLowerCase() === OWNER_EMAIL ? DON_WORK : e.toLowerCase())
+  const viewer = workEmail(props.viewerEmail ?? '')
+  const teamCc = [workEmail(inv.agent_id), DON_WORK].filter(e => e && e !== viewer)
+  const allCc = [...new Set([...ccList(ap.cc), ...teamCc])]
+  const mailto = `mailto:${ap.email.trim()}${allCc.length ? `?cc=${encodeURIComponent(allCc.join(','))}&` : '?'}subject=${encodeURIComponent(tmpl.subject)}&body=${encodeURIComponent(tmpl.body)}`
 
   return (
     <div className="drawer-body" onChangeCapture={() => setTouched(true)}>
