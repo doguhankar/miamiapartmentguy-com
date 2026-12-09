@@ -60,7 +60,7 @@ export async function POST(request: NextRequest) {
     if (uploadError) throw new Error(`PDF upload failed: ${uploadError.message}`)
 
     // Update building_address on the invoice row too, and clear the out-of-date flag
-    await admin.from('invoices').update({ building_address: buildingAddress, pdf_stale: false }).eq('id', invoiceId)
+    await admin.from('invoices').update({ building_address: buildingAddress }).eq('id', invoiceId)
 
     return NextResponse.json({ ok: true, invoiceNumber: inv.invoice_number, path })
   } catch (error) {

@@ -404,6 +404,8 @@ export default function InvoicesPage() {
     }
     setBusy(null)
     await load()
+    const PDF_FIELDS: (keyof Invoice)[] = ['tenant_name', 'unit_number', 'lease_start', 'lease_term_months', 'building_name', 'building_address', 'amount', 'invoice_date', 'due_date']
+    if (PDF_FIELDS.some(f => f in patch)) await regenPdf(inv)
     return null
   }
 
@@ -964,11 +966,9 @@ function InvoiceDetail(props: {
               {pdf && inv.pdf_stale && <span className="need">Out of date</span>}
               {!pdf && <span className="need">Not made yet</span>}
               {pdf && <button className="linkish" onClick={() => props.onOpenFile(pdf.storage_path)}>View</button>}
-              {(!pdf || inv.pdf_stale) && (
-                <button className="linkish pink" disabled={busy === `regen-${inv.id}`} onClick={() => props.onRegen(inv)}>
-                  {busy === `regen-${inv.id}` ? 'Working…' : pdf ? 'Regenerate' : 'Make PDF'}
-                </button>
-              )}
+              <button className={`linkish ${!pdf || inv.pdf_stale ? 'pink' : 'quiet'}`} disabled={busy === `regen-${inv.id}`} onClick={() => props.onRegen(inv)}>
+                {busy === `regen-${inv.id}` ? 'Rebuilding…' : pdf ? 'Regenerate' : 'Make PDF'}
+              </button>
             </span>
           </div>
           {brokerFile && (
@@ -1156,7 +1156,7 @@ const css = `
 .d-followup { display:flex; flex-direction:column; gap:8px; margin-bottom:12px; }
 .d-paid { font-size:13px; margin:0 0 12px; }
 .inline-error { color:${C.red}; font-size:12.5px; font-weight:600; margin:0 0 8px; }
-.d-grid { display:grid; grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr); gap:28px; margin-top:22px; padding-top:22px; border-top:1px solid ${C.border}; }
+.d-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:28px; margin-top:22px; padding-top:22px; border-top:1px solid ${C.border}; }
 .d-sec { margin-top:22px; padding-top:20px; border-top:1px solid ${C.border}; }
 .d-h { font-size:11px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:${C.faint}; margin:0 0 12px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 .d-h .chip { text-transform:none; letter-spacing:0; }
@@ -1170,15 +1170,15 @@ const css = `
 .doc { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
 .doc-lbl { width:110px; flex:none; color:${C.muted}; }
 /* Drawer fields read like text: a border shows on hover, pink on focus. One click edits. */
-.kv { display:grid; grid-template-columns:96px minmax(0,1fr); align-items:center; gap:10px; min-height:36px; }
+.kv { display:grid; grid-template-columns:84px minmax(0,1fr); align-items:center; gap:10px; min-height:36px; }
 .kv .k { font-size:12.5px; color:${C.muted}; }
-.kv .v { display:flex; align-items:center; gap:10px; flex-wrap:wrap; min-width:0; font-size:13.5px; }
+.kv .v { display:flex; align-items:center; gap:8px; flex-wrap:nowrap; min-width:0; font-size:13.5px; }
 .t { font:500 14px "Inter",sans-serif; color:${C.ink}; padding:6px 8px; margin-left:-9px; border:1px solid transparent; border-radius:8px; background:transparent; width:100%; min-width:0; }
 .t:hover { border-color:${C.border}; background:#FAFAF9; }
 .t:focus { outline:none; border-color:${C.pink}; background:#fff; }
 .t::placeholder { color:${C.faint}; font-weight:400; }
-.t-date { width:150px; } .t-num { width:56px; }
-.unit { font-size:13.5px; color:${C.ink}; margin-left:-4px; }
+.t-date { width:138px; flex:none; } .t-num { width:3.2em; flex:none; }
+.unit { font-size:14px; font-weight:500; color:${C.ink}; margin-left:-10px; }
 .d-h-gap { margin-top:22px; }
 .ap-note { font-size:12px; color:${C.muted}; margin:10px 0 0; line-height:1.45; }
 .drop { display:inline-flex; align-items:center; padding:6px 12px; border:1px dashed ${C.pink}; border-radius:999px; color:${C.pink}; font-size:12.5px; font-weight:600; cursor:pointer; transition:background .15s ease; }
