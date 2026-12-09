@@ -783,7 +783,7 @@ function InvoiceDetail(props: {
   const [leaseTerm, setLeaseTerm] = useState(String(inv.lease_term_months))
   const [buildingName, setBuildingName] = useState(inv.building_name)
   const [buildingAddress, setBuildingAddress] = useState(inv.building_address ?? '')
-  const [amount, setAmount] = useState(String(inv.amount))
+  const [amount, setAmount] = useState(usd(inv.amount))
   const [invoiceDate, setInvoiceDate] = useState(inv.invoice_date ?? '')
   const [dueDate, setDueDate] = useState(inv.due_date ?? '')
   const [notes, setNotes] = useState(inv.notes ?? '')
@@ -934,31 +934,32 @@ function InvoiceDetail(props: {
 
       <div className="d-grid">
         <section>
-          <h3 className="d-h">Invoice</h3>
-          <dl className="facts">
-            <dt>Tenant</dt><dd><input className="fact-input" value={tenant} onChange={e => setTenant(e.target.value)} /></dd>
-            <dt>Unit</dt><dd><input className="fact-input" style={{ width: 100 }} value={unit} onChange={e => setUnit(e.target.value)} placeholder="e.g. 307" /></dd>
-            <dt>Lease start</dt><dd>
-              <input
-                className="fact-input" type="date" style={{ width: 150 }} value={leaseStart}
-                onChange={e => { const v = e.target.value; setLeaseStart(v); if (v) setDueDate(addDays(v, 30)) }}
-              />
+          <h3 className="d-h">Deal</h3>
+          <div className="kv"><span className="k">Tenant</span><input className="t" value={tenant} onChange={e => setTenant(e.target.value)} /></div>
+          <div className="kv"><span className="k">Unit</span><input className="t" value={unit} onChange={e => setUnit(e.target.value)} placeholder="Add unit" /></div>
+          <div className="kv">
+            <span className="k">Lease start</span>
+            <span className="v">
+              <input className="t t-date" type="date" value={leaseStart} onChange={e => { const v = e.target.value; setLeaseStart(v); if (v) setDueDate(addDays(v, 30)) }} />
               <MoveInPill leaseStart={leaseStart || null} today={today} />
-            </dd>
-            <dt>Lease term</dt><dd><input className="fact-input" type="number" min={1} style={{ width: 70 }} value={leaseTerm} onChange={e => setLeaseTerm(e.target.value)} /> months</dd>
-            <dt>Bill to</dt><dd>
-              <div className="bill-to">
-                <input className="fact-input" value={buildingName} onChange={e => setBuildingName(e.target.value)} />
-                <input className="fact-input" value={buildingAddress} onChange={e => setBuildingAddress(e.target.value)} placeholder="Address (optional)" />
-              </div>
-            </dd>
-            <dt>Amount</dt><dd><input className="fact-input" style={{ width: 120 }} inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></dd>
-            <dt>Invoice date</dt><dd><input className="fact-input" type="date" style={{ width: 150 }} value={invoiceDate} onChange={e => setInvoiceDate(e.target.value)} /></dd>
-            <dt>Due</dt><dd><input className="fact-input" type="date" style={{ width: 150 }} value={dueDate} onChange={e => setDueDate(e.target.value)} /></dd>
-          </dl>
-          <div className="docs">
-            <div className="doc">
-              <span className="doc-lbl">Invoice PDF</span>
+            </span>
+          </div>
+          <div className="kv">
+            <span className="k">Lease term</span>
+            <span className="v"><input className="t t-num" type="number" min={1} value={leaseTerm} onChange={e => setLeaseTerm(e.target.value)} /><span className="unit">months</span></span>
+          </div>
+
+          <h3 className="d-h d-h-gap">Billing</h3>
+          <div className="kv"><span className="k">Bill to</span><input className="t" value={buildingName} onChange={e => setBuildingName(e.target.value)} /></div>
+          <div className="kv"><span className="k">Address</span><input className="t" value={buildingAddress} onChange={e => setBuildingAddress(e.target.value)} placeholder="Add address" /></div>
+          <div className="kv"><span className="k">Amount</span><input className="t" inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></div>
+          <div className="kv"><span className="k">Invoiced</span><input className="t t-date" type="date" value={invoiceDate} onChange={e => setInvoiceDate(e.target.value)} /></div>
+          <div className="kv"><span className="k">Due</span><input className="t t-date" type="date" value={dueDate} onChange={e => setDueDate(e.target.value)} /></div>
+
+          <h3 className="d-h d-h-gap">Documents</h3>
+          <div className="kv">
+            <span className="k">Invoice PDF</span>
+            <span className="v">
               {pdf && !inv.pdf_stale && <span className="ok-mark">✓</span>}
               {pdf && inv.pdf_stale && <span className="need">Out of date</span>}
               {!pdf && <span className="need">Not made yet</span>}
@@ -968,59 +969,55 @@ function InvoiceDetail(props: {
                   {busy === `regen-${inv.id}` ? 'Working…' : pdf ? 'Regenerate' : 'Make PDF'}
                 </button>
               )}
-            </div>
-            {brokerFile && (
-              <div className="doc">
-                <span className="doc-lbl">Broker reg.</span>
+            </span>
+          </div>
+          {brokerFile && (
+            <div className="kv">
+              <span className="k">Broker reg.</span>
+              <span className="v">
                 <span className="ok-mark">✓</span>
                 <button className="linkish" onClick={() => props.onOpenFile(brokerFile.storage_path)}>View</button>
                 <button className="linkish quiet" onClick={() => props.onRemove(brokerFile)}>Remove</button>
-              </div>
-            )}
-            {inv.broker_reg_required && !brokerFile && (
-              // Broker registrations are signed on paper: snap a photo (phones offer the camera
-              // in this picker) or drag a scan in on desktop.
-              <div>
+              </span>
+            </div>
+          )}
+          {inv.broker_reg_required && !brokerFile && (
+            // Paper form: one slim line you can tap (phones offer the camera) or drop a scan on.
+            <div className="kv">
+              <span className="k">Broker reg.</span>
+              <span className="v">
                 <label
                   className={`drop ${dragOver ? 'over' : ''} ${busy === `up-${inv.id}` ? 'busy' : ''}`}
                   onDragOver={e => { e.preventDefault(); setDragOver(true) }}
                   onDragLeave={() => setDragOver(false)}
                   onDrop={e => { e.preventDefault(); setDragOver(false); const f = e.dataTransfer.files?.[0]; if (f) props.onUpload(inv, f, 'broker_reg') }}
                 >
-                  <span className="drop-title">{busy === `up-${inv.id}` ? 'Uploading…' : 'Add broker registration'}</span>
-                  <span className="drop-sub">Tap to take a photo or pick a file, or drag a scan here</span>
+                  {busy === `up-${inv.id}` ? 'Uploading…' : '+ Add photo or file'}
                   <input type="file" accept="image/*,application/pdf,.pdf,.heic" hidden onChange={e => { const f = e.target.files?.[0]; if (f) props.onUpload(inv, f, 'broker_reg'); e.target.value = '' }} />
                 </label>
-                <button className="linkish quiet" style={{ marginTop: 6 }} onClick={() => act({ broker_reg_required: false })}>Not needed for this deal</button>
-              </div>
-            )}
-            {otherFiles.map(a => (
-              <div className="doc" key={a.id}>
-                <span className="doc-lbl">File</span>
+                <button className="linkish quiet" onClick={() => act({ broker_reg_required: false })}>Not needed</button>
+              </span>
+            </div>
+          )}
+          {otherFiles.map(a => (
+            <div className="kv" key={a.id}>
+              <span className="k">File</span>
+              <span className="v">
                 <button className="linkish" onClick={() => props.onOpenFile(a.storage_path)}>{a.file_name}</button>
                 <button className="linkish quiet" onClick={() => props.onRemove(a)}>Remove</button>
-              </div>
-            ))}
-          </div>
+              </span>
+            </div>
+          ))}
         </section>
 
         <section>
           <h3 className="d-h">Accounts payable</h3>
-          {!inv.ap_email && apContact?.ap_email && <p className="hint">{inv.building_name}’s saved AP contact is filled in. Save to use it on this invoice.</p>}
-          <div className="form">
-            <label>AP email<input type="email" inputMode="email" autoComplete="off" value={ap.email} onChange={e => setAp({ ...ap, email: e.target.value })} placeholder="ap@building.com" /></label>
-            <label>CC <span className="muted">(optional, comma separated)</span><input value={ap.cc} onChange={e => setAp({ ...ap, cc: e.target.value })} placeholder="manager@building.com" /></label>
-            <div className="two">
-              <label>Contact name<input value={ap.name} onChange={e => setAp({ ...ap, name: e.target.value })} /></label>
-              <label>Phone<input type="tel" value={ap.phone} onChange={e => setAp({ ...ap, phone: e.target.value })} /></label>
-            </div>
-            {inv.building_id && (
-              <label className="toggle">
-                <input type="checkbox" checked={ap.saveToBuilding} onChange={e => setAp({ ...ap, saveToBuilding: e.target.checked })} />
-                Save as {inv.building_name}’s AP contact for future invoices
-              </label>
-            )}
-          </div>
+          <div className="kv"><span className="k">AP email</span><input className="t" type="email" inputMode="email" autoComplete="off" value={ap.email} onChange={e => setAp({ ...ap, email: e.target.value })} placeholder="ap@building.com" /></div>
+          <div className="kv"><span className="k">CC</span><input className="t" value={ap.cc} onChange={e => setAp({ ...ap, cc: e.target.value })} placeholder="Add, separated by commas" /></div>
+          <div className="kv"><span className="k">Contact</span><input className="t" value={ap.name} onChange={e => setAp({ ...ap, name: e.target.value })} placeholder="Add name" /></div>
+          <div className="kv"><span className="k">Phone</span><input className="t" type="tel" value={ap.phone} onChange={e => setAp({ ...ap, phone: e.target.value })} placeholder="Add phone" /></div>
+          {inv.building_id && <p className="ap-note">Saved as {inv.building_name}’s AP contact for future invoices.</p>}
+          {!inv.ap_email && apContact?.ap_email && <p className="ap-note">Filled in from {inv.building_name}’s saved contact. Save to use it here.</p>}
         </section>
       </div>
 
@@ -1172,11 +1169,21 @@ const css = `
 .docs { display:flex; flex-direction:column; gap:10px; margin-top:16px; font-size:13px; }
 .doc { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
 .doc-lbl { width:110px; flex:none; color:${C.muted}; }
-.drop { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; text-align:center; padding:18px 14px; border:1.5px dashed ${C.pink}; border-radius:12px; background:${C.pinkSoft}; cursor:pointer; transition:background .15s ease, border-color .15s ease; }
-.drop:hover, .drop.over { background:#FBDCE7; border-style:solid; }
+/* Drawer fields read like text: a border shows on hover, pink on focus. One click edits. */
+.kv { display:grid; grid-template-columns:96px minmax(0,1fr); align-items:center; gap:10px; min-height:36px; }
+.kv .k { font-size:12.5px; color:${C.muted}; }
+.kv .v { display:flex; align-items:center; gap:10px; flex-wrap:wrap; min-width:0; font-size:13.5px; }
+.t { font:500 14px "Inter",sans-serif; color:${C.ink}; padding:6px 8px; margin-left:-9px; border:1px solid transparent; border-radius:8px; background:transparent; width:100%; min-width:0; }
+.t:hover { border-color:${C.border}; background:#FAFAF9; }
+.t:focus { outline:none; border-color:${C.pink}; background:#fff; }
+.t::placeholder { color:${C.faint}; font-weight:400; }
+.t-date { width:150px; } .t-num { width:56px; }
+.unit { font-size:13.5px; color:${C.ink}; margin-left:-4px; }
+.d-h-gap { margin-top:22px; }
+.ap-note { font-size:12px; color:${C.muted}; margin:10px 0 0; line-height:1.45; }
+.drop { display:inline-flex; align-items:center; padding:6px 12px; border:1px dashed ${C.pink}; border-radius:999px; color:${C.pink}; font-size:12.5px; font-weight:600; cursor:pointer; transition:background .15s ease; }
+.drop:hover, .drop.over { background:${C.pinkSoft}; border-style:solid; }
 .drop.busy { opacity:.6; pointer-events:none; }
-.drop-title { font-size:13.5px; font-weight:700; color:${C.pink}; }
-.drop-sub { font-size:12px; color:${C.muted}; }
 .ok-mark { color:${C.green}; font-weight:700; }
 .need { color:${C.pink}; font-weight:600; }
 .linkish.pink { color:${C.pink}; font-weight:600; }
