@@ -404,6 +404,8 @@ export default function InvoicesPage() {
     }
     setBusy(null)
     await load()
+    const PDF_FIELDS: (keyof Invoice)[] = ['tenant_name', 'unit_number', 'lease_start', 'lease_term_months', 'building_name', 'building_address', 'amount', 'invoice_date', 'due_date']
+    if (PDF_FIELDS.some(f => f in patch)) await regenPdf(inv)
     return null
   }
 
@@ -964,11 +966,9 @@ function InvoiceDetail(props: {
               {pdf && inv.pdf_stale && <span className="need">Out of date</span>}
               {!pdf && <span className="need">Not made yet</span>}
               {pdf && <button className="linkish" onClick={() => props.onOpenFile(pdf.storage_path)}>View</button>}
-              {(!pdf || inv.pdf_stale) && (
-                <button className="linkish pink" disabled={busy === `regen-${inv.id}`} onClick={() => props.onRegen(inv)}>
-                  {busy === `regen-${inv.id}` ? 'Working…' : pdf ? 'Regenerate' : 'Make PDF'}
-                </button>
-              )}
+              <button className={`linkish ${!pdf || inv.pdf_stale ? 'pink' : 'quiet'}`} disabled={busy === `regen-${inv.id}`} onClick={() => props.onRegen(inv)}>
+                {busy === `regen-${inv.id}` ? 'Rebuilding…' : pdf ? 'Regenerate' : 'Make PDF'}
+              </button>
             </span>
           </div>
           {brokerFile && (
