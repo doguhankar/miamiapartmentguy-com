@@ -378,39 +378,64 @@ export default function InvoicesPage() {
   }
 
   // ── actions (all RLS-scoped to the signed-in agent) ────────────────────────
-  const patchInvoice = async (id: number, patch: Partial<Invoice>, msg: string) => {
+  const patchInvoice = async (id: number, patch: Partial<Invoice>): Promise<string | null> => {
     const sb = sbRef.current
-    if (!sb) return
+    if (!sb) return 'Not signed in. Refresh and try again.'
     setBusy(`inv-${id}`)
     const { error } = await sb.from('invoices').update(patch).eq('id', id)
     setBusy(null)
-    if (error) return showToast(`Not saved: ${error.message}`)
+    if (error) return `Not saved: ${error.message}`
     setInvoices(prev => prev.map(i => (i.id === id ? { ...i, ...patch } : i)))
-    showToast(msg)
+    return null
   }
 
-  const saveApContact = async (inv: Invoice, form: { name: string; email: string; cc: string; phone: string; saveToBuilding: boolean }) => {
+  // The drawer's one Save: typed invoice fields + AP contact in a single write.
+  // Returns an error message for the drawer to show inline, or null on success.
+  const saveDetail = async (inv: Invoice, patch: Partial<Invoice>, form: { name: string; email: string; cc: string; phone: string; saveToBuilding: boolean } | null): Promise<string | null> => {
     const sb = sbRef.current
-    if (!sb) return
-    const email = form.email.trim().toLowerCase()
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return showToast('Enter a valid AP email')
-    const cc = form.cc.split(/[,\s]+/).map(s => s.trim().toLowerCase()).filter(Boolean)
-    const bad = cc.find(c => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(c))
-    if (bad) return showToast(`CC email looks wrong: ${bad}`)
-    setBusy(`ap-${inv.id}`)
-    const { error } = await sb.from('invoices').update({ ap_email: email, ap_cc_emails: cc }).eq('id', inv.id)
-    if (!error && form.saveToBuilding && inv.building_id) {
+    if (!sb) return 'Not signed in. Refresh and try again.'
+    const full: Partial<Invoice> = { ...patch }
+    let email = ''
+    let cc: string[] = []
+    if (form) {
+      email = form.email.trim().toLowerCase()
+      if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return 'AP email doesn’t look right.'
+      cc = form.cc.split(/[,\s]+/).map(c => c.trim().toLowerCase()).filter(Boolean)
+      const bad = cc.find(c => !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(c))
+      if (bad) return `CC email looks wrong: ${bad}`
+      full.ap_email = email || null
+      full.ap_cc_emails = cc
+    }
+    setBusy(`inv-${inv.id}`)
+    if (Object.keys(full).length > 0) {
+      const { error } = await sb.from('invoices').update(full).eq('id', inv.id)
+      if (error) { setBusy(null); return `Not saved: ${error.message}` }
+    }
+    if (form && email && form.saveToBuilding && inv.building_id) {
       const { error: apErr } = await sb.from('building_ap_contacts').upsert(
         { building_id: inv.building_id, ap_name: form.name || null, ap_email: email, ap_cc_emails: cc, ap_phone: form.phone || null, verified_by: user?.email, verified_at: new Date().toISOString() },
         { onConflict: 'building_id' },
       )
-      if (apErr) showToast(`Saved on invoice, not on building: ${apErr.message}`)
+      if (apErr) { setBusy(null); await load(); return `Saved on this invoice, but not as ${inv.building_name}’s AP contact: ${apErr.message}` }
     }
     setBusy(null)
-    if (error) return showToast(`Not saved: ${error.message}`)
     await load()
-    showToast(form.saveToBuilding && inv.building_id ? `AP contact saved for ${inv.building_name}` : 'AP contact saved')
+    return null
   }
+
+  // Unsaved edits in the drawer block closing it without a confirm.
+  const drawerDirty = useRef(false)
+  const onDirtyChange = useCallback((d: boolean) => { drawerDirty.current = d }, [])
+  const closeDrawer = () => {
+    if (drawerDirty.current && !confirm('Discard unsaved changes?')) return
+    drawerDirty.current = false
+    setOpenId(null)
+  }
+  useEffect(() => {
+    const warn = (e: BeforeUnloadEvent) => { if (drawerDirty.current) { e.preventDefault(); e.returnValue = '' } }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [])
 
   const upload = async (inv: Invoice, file: File, kind: 'broker_reg' | 'other') => {
     const sb = sbRef.current
@@ -429,7 +454,6 @@ export default function InvoicesPage() {
     setBusy(null)
     if (rowErr) return showToast(`Uploaded, but not linked: ${rowErr.message}`)
     await load()
-    showToast(kind === 'broker_reg' ? 'Broker registration attached' : 'File attached')
   }
 
   const uploadW9 = async (file: File) => {
@@ -441,7 +465,6 @@ export default function InvoicesPage() {
     setBusy(null)
     if (error) return showToast(`W-9 upload failed: ${error.message}`)
     setW9OnFile(true)
-    showToast('W-9 on file. It attaches to every invoice.')
   }
 
   const openFile = async (path: string) => {
@@ -459,31 +482,6 @@ export default function InvoicesPage() {
     if (error) return showToast(`Not removed: ${error.message}`)
     await sb.storage.from(BUCKET).remove([att.storage_path])
     setAttachments(prev => prev.filter(a => a.id !== att.id))
-    showToast('Removed')
-  }
-
-  const sendInvoice = async (inv: Invoice) => {
-    const sb = sbRef.current
-    if (!sb) return
-    setBusy(`send-${inv.id}`)
-    const { data: { session } } = await sb.auth.getSession()
-    const token = session?.access_token
-    if (!token) { showToast('Not signed in'); setBusy(null); return }
-    try {
-      const res = await fetch('/api/invoices/send', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ invoiceId: inv.id }),
-      })
-      const json = await res.json()
-      if (!res.ok) throw new Error(json.error ?? 'Failed')
-      showToast(`Invoice sent to ${inv.ap_email} ✓`)
-      window.location.reload()
-    } catch (e) {
-      showToast(`Send failed: ${e instanceof Error ? e.message : 'unknown error'}`)
-    } finally {
-      setBusy(null)
-    }
   }
 
   const regenPdf = async (inv: Invoice) => {
@@ -501,7 +499,7 @@ export default function InvoicesPage() {
       })
       const json = await res.json()
       if (!res.ok) throw new Error(json.error ?? 'Failed')
-      showToast('PDF regenerated ✓')
+      await load()
     } catch (e) {
       showToast(`Regen failed: ${e instanceof Error ? e.message : 'unknown error'}`)
     } finally {
@@ -539,7 +537,6 @@ export default function InvoicesPage() {
     setNewOpen(false)
     await load()
     setOpenId(payload.id)
-    showToast(`${payload.invoiceNumber} created as a draft`)
   }
 
   // ── auth screens ───────────────────────────────────────────────────────────
@@ -695,7 +692,7 @@ export default function InvoicesPage() {
         </div>
       </main>
 
-      <div className={`scrim ${openId != null ? 'open' : ''}`} onClick={() => setOpenId(null)} />
+      <div className={`scrim ${openId != null ? 'open' : ''}`} onClick={closeDrawer} />
       <aside className={`drawer ${openId != null ? 'open' : ''}`}>
         {openId != null && (() => {
           const inv = invoices.find(i => i.id === openId)
@@ -703,8 +700,9 @@ export default function InvoicesPage() {
           const { checks, ready } = readiness(inv)
           return (
             <>
-              <button className="drawer-close" onClick={() => setOpenId(null)} aria-label="Close">×</button>
+              <button className="drawer-close" onClick={closeDrawer} aria-label="Close">×</button>
               <InvoiceDetail
+                key={inv.id}
                 inv={inv}
                 today={today}
                 checks={checks}
@@ -715,12 +713,12 @@ export default function InvoicesPage() {
                 busy={busy}
                 showAgentTag={isOwner && agentView === 'owner'}
                 onPatch={patchInvoice}
-                onSaveAp={saveApContact}
+                onSaveAll={saveDetail}
+                onDirtyChange={onDirtyChange}
                 onUpload={upload}
                 onOpenFile={openFile}
                 onRemove={removeAttachment}
                 onRegen={regenPdf}
-                onSend={sendInvoice}
               />
             </>
           )
@@ -757,6 +755,12 @@ export default function InvoicesPage() {
 }
 
 // ── detail panel ─────────────────────────────────────────────────────────────
+type ApForm = { name: string; email: string; cc: string; phone: string; saveToBuilding: boolean }
+
+const ccList = (cc: string) => cc.split(/[,\s]+/).map(s => s.trim().toLowerCase()).filter(Boolean)
+
+// Everything about one invoice, on one surface. Typed fields wait for a single Save;
+// status buttons, uploads and toggles still act immediately because they're actions, not edits.
 function InvoiceDetail(props: {
   inv: Invoice
   today: string
@@ -767,51 +771,108 @@ function InvoiceDetail(props: {
   apContact?: ApContact
   busy: string | null
   showAgentTag?: boolean
-  onPatch: (id: number, patch: Partial<Invoice>, msg: string) => void
-  onSaveAp: (inv: Invoice, form: { name: string; email: string; cc: string; phone: string; saveToBuilding: boolean }) => void
+  onPatch: (id: number, patch: Partial<Invoice>) => Promise<string | null>
+  onSaveAll: (inv: Invoice, patch: Partial<Invoice>, ap: ApForm | null) => Promise<string | null>
+  onDirtyChange: (dirty: boolean) => void
   onUpload: (inv: Invoice, file: File, kind: 'broker_reg' | 'other') => void
   onOpenFile: (path: string) => void
   onRemove: (att: Attachment) => void
   onRegen: (inv: Invoice) => void
-  onSend: (inv: Invoice) => void
 }) {
   const { inv, today, checks, ready, attachments, emails, apContact, busy } = props
-  const [ap, setAp] = useState({
+
+  // Baselines come from the saved invoice, so "dirty" clears itself after a save reloads it.
+  const baseAp: ApForm = {
     name: apContact?.ap_name ?? '',
     email: inv.ap_email ?? apContact?.ap_email ?? '',
-    cc: (inv.ap_cc_emails?.length ? inv.ap_cc_emails : apContact?.ap_cc_emails ?? []).join(', '),
+    // Only borrow the building's CC list when the invoice has no AP contact of its own yet.
+    cc: (inv.ap_email ? inv.ap_cc_emails ?? [] : apContact?.ap_cc_emails ?? []).join(', '),
     phone: apContact?.ap_phone ?? '',
     saveToBuilding: true,
-  })
-  const [paidAmount, setPaidAmount] = useState(String(inv.amount))
-  const [paidDate, setPaidDate] = useState(today)
-  const [eta, setEta] = useState(inv.payment_eta ?? '')
-  const [notes, setNotes] = useState(inv.notes ?? '')
-  const [unit, setUnit] = useState(inv.unit_number === 'n/a' ? '' : inv.unit_number)
-  const [confirmSend, setConfirmSend] = useState(false)
-  // Collapsed by default — most invoices only need the one next-step action.
-  // "Update every field" still works, it's just a tap away instead of always on screen.
-  const [detailsOpen, setDetailsOpen] = useState(false)
-  const [moreOpen, setMoreOpen] = useState(false)
-
-  // Every fact on the invoice is editable — small text boxes, save on blur.
+  }
+  const [ap, setAp] = useState<ApForm>(baseAp)
   const [tenant, setTenant] = useState(inv.tenant_name)
-  const [leaseStart, setLeaseStart] = useState(inv.lease_start)
+  const [unit, setUnit] = useState(!inv.unit_number || inv.unit_number === 'n/a' ? '' : inv.unit_number)
+  const [leaseStart, setLeaseStart] = useState(inv.lease_start ?? '')
   const [leaseTerm, setLeaseTerm] = useState(String(inv.lease_term_months))
   const [buildingName, setBuildingName] = useState(inv.building_name)
   const [buildingAddress, setBuildingAddress] = useState(inv.building_address ?? '')
   const [amount, setAmount] = useState(String(inv.amount))
-  const [invoiceDate, setInvoiceDate] = useState(inv.invoice_date)
-  const [dueDate, setDueDate] = useState(inv.due_date)
+  const [invoiceDate, setInvoiceDate] = useState(inv.invoice_date ?? '')
+  const [dueDate, setDueDate] = useState(inv.due_date ?? '')
+  const [notes, setNotes] = useState(inv.notes ?? '')
+
+  const [paidAmount, setPaidAmount] = useState(String(inv.amount))
+  const [paidDate, setPaidDate] = useState(today)
+  const [eta, setEta] = useState(inv.payment_eta ?? '')
+
+  // Prefilled suggestions (a building's saved AP contact) enable Save, but only real typing
+  // should trigger the "discard unsaved changes?" guard when closing.
+  const [touched, setTouched] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [savedFlash, setSavedFlash] = useState(false)
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
 
   const pdf = attachments.find(a => a.kind === 'invoice_pdf')
   const others = attachments.filter(a => a.kind !== 'invoice_pdf')
-  const apSuggested = !inv.ap_email && apContact?.ap_email
   const missing = missingOf(checks)
   const [dBg, dFg] = STATUS_TONE[inv.status]
 
+  // What would change on Save. Invalid entries are left out here and caught in save().
+  const factPatch: Partial<Invoice> = {}
+  if (tenant.trim() && tenant.trim() !== inv.tenant_name) factPatch.tenant_name = tenant.trim()
+  if ((unit.trim() || 'n/a') !== (inv.unit_number || 'n/a')) factPatch.unit_number = unit.trim() || 'n/a'
+  if (leaseStart && leaseStart !== (inv.lease_start ?? '')) factPatch.lease_start = leaseStart
+  const termN = parseInt(leaseTerm, 10)
+  if (String(termN) === leaseTerm.trim() && termN !== inv.lease_term_months) factPatch.lease_term_months = termN
+  if (buildingName.trim() && buildingName.trim() !== inv.building_name) factPatch.building_name = buildingName.trim()
+  if (buildingAddress.trim() !== (inv.building_address ?? '')) factPatch.building_address = buildingAddress.trim() || null
+  const amountN = Number(amount.replace(/[$,\s]/g, ''))
+  if (amount.trim() && amountN !== inv.amount) factPatch.amount = amountN
+  if (invoiceDate && invoiceDate !== (inv.invoice_date ?? '')) factPatch.invoice_date = invoiceDate
+  if (dueDate && dueDate !== (inv.due_date ?? '')) factPatch.due_date = dueDate
+  if (notes !== (inv.notes ?? '')) factPatch.notes = notes
+
+  const savedCc = (inv.ap_cc_emails ?? []).join(', ')
+  const contactFieldsCount = !!inv.building_id && ap.saveToBuilding
+  const apDirty =
+    ap.email.trim().toLowerCase() !== (inv.ap_email ?? '') ||
+    ccList(ap.cc).join(', ') !== savedCc ||
+    (contactFieldsCount && (ap.name !== baseAp.name || ap.phone !== baseAp.phone))
+  const dirty = Object.keys(factPatch).length > 0 || apDirty
+
+  const { onDirtyChange } = props
+  useEffect(() => { onDirtyChange(dirty && touched) }, [dirty, touched, onDirtyChange])
+
+  const save = async () => {
+    setSaveError(null)
+    if (!tenant.trim()) return setSaveError('Tenant name can’t be empty.')
+    if (!buildingName.trim()) return setSaveError('Bill-to building can’t be empty.')
+    if (!Number.isFinite(termN) || termN <= 0 || String(termN) !== leaseTerm.trim()) return setSaveError('Lease term must be a whole number of months.')
+    if (!Number.isFinite(amountN) || amountN <= 0) return setSaveError('Amount must be a number above $0.')
+    setSaving(true)
+    const err = await props.onSaveAll(inv, factPatch, apDirty ? ap : null)
+    setSaving(false)
+    if (err) return setSaveError(err)
+    setTouched(false)
+    setSavedFlash(true)
+    setTimeout(() => setSavedFlash(false), 1800)
+  }
+
+  // Immediate actions (status, toggles, void) report failures inline, never as a toast.
+  const act = async (patch: Partial<Invoice>) => {
+    setActionError(null)
+    const err = await props.onPatch(inv.id, patch)
+    if (err) setActionError(err)
+  }
+
+  const apEmailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ap.email.trim())
+  const tmpl = buildApEmailText(inv)
+  const mailto = `mailto:${ap.email.trim()}${ap.cc.trim() ? `?cc=${encodeURIComponent(ccList(ap.cc).join(','))}&` : '?'}subject=${encodeURIComponent(tmpl.subject)}&body=${encodeURIComponent(tmpl.body)}`
+
   return (
-    <div className="drawer-body">
+    <div className="drawer-body" onChangeCapture={() => setTouched(true)}>
       <div className="d-head">
         <div className="d-avatar" style={avatarStyle(inv.tenant_name)}>{initials(inv.tenant_name)}</div>
         <div className="d-head-text">
@@ -822,257 +883,113 @@ function InvoiceDetail(props: {
           <div className="d-building">{inv.building_name}{inv.unit_number && inv.unit_number !== 'n/a' ? ` #${inv.unit_number}` : ''}</div>
         </div>
       </div>
+
       <div className="d-amount-row">
         <div className="d-amount">{usd(inv.amount)}</div>
-        <span className="badge" style={{ background: dBg, color: dFg }}>{STATUS_LABEL[inv.status]}</span>
-      </div>
-
-      {/* One line, one job: what's next on this invoice. */}
-      <div className="next">
-        {inv.status === 'draft' && (
-          <>
-            <div className="next-row">
-              <span className={`chip ${ready ? 'chip-ready' : 'chip-todo'}`}>{ready ? 'Ready to send' : `Missing: ${missing.join(', ')}`}</span>
-            </div>
-            <div className="next-actions">
-              <button className="btn btn-dark btn-send" disabled={!ready} onClick={() => props.onPatch(inv.id, { status: 'with_broker', broker_sent_at: new Date().toISOString() }, `Handed to ${BROKER_NAME}`)}>
-                Hand to {BROKER_NAME}
-              </button>
-              <button className="linkish" disabled={busy === `send-${inv.id}` || !inv.ap_email} onClick={() => setConfirmSend(true)}>
-                {busy === `send-${inv.id}` ? 'Sending…' : 'Send it yourself'}
-              </button>
-              <button className="linkish" onClick={() => props.onPatch(inv.id, { status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 }, 'Marked sent')}>Mark sent</button>
-            </div>
-          </>
-        )}
-
-        {inv.status === 'with_broker' && (
-          <>
-            <div className="next-row">
-              <span className="chip" style={{ background: C.pinkSoft, color: C.pink }}>With {BROKER_NAME} since {shortDate(toEasternDate(inv.broker_sent_at))}</span>
-            </div>
-            <div className="next-actions">
-              <button className="btn btn-dark btn-send" onClick={() => props.onPatch(inv.id, { status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 }, `Marked sent by ${BROKER_NAME}`)}>
-                {BROKER_NAME} sent it
-              </button>
-              <button className="linkish" onClick={() => props.onPatch(inv.id, { status: 'draft', broker_sent_at: null }, 'Moved back to draft')}>Move back to draft</button>
-            </div>
-          </>
-        )}
-
-
-        {confirmSend && (
-          <div className="confirm-overlay" onClick={() => setConfirmSend(false)}>
-            <div className="confirm-modal" onClick={e => e.stopPropagation()}>
-              <p>Are you sure you want to send this invoice?</p>
-              <div className="confirm-actions">
-                <button className="btn btn-dark" onClick={() => {
-                  setConfirmSend(false)
-                  props.onSend(inv)
-                }}>Yes, send it</button>
-                <button className="btn btn-ghost" onClick={() => setConfirmSend(false)}>Cancel</button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {(inv.status === 'sent' || inv.status === 'acknowledged' || inv.status === 'escalated') && (
-          <>
-            <div className="next-actions">
-              <input id={`eta-${inv.id}`} type="date" value={eta} onChange={e => setEta(e.target.value)} className="fact-input" style={{ width: 150 }} />
-              <button className="btn btn-ghost" onClick={() => props.onPatch(inv.id, { status: 'acknowledged', acknowledged_at: inv.acknowledged_at ?? new Date().toISOString(), payment_eta: eta || null, sequence_paused: true }, 'Logged their response. Follow-ups paused.')}>They responded</button>
-            </div>
-            <div className="next-actions" style={{ marginTop: 8 }}>
-              <input id={`paid-amt-${inv.id}`} inputMode="decimal" value={paidAmount} onChange={e => setPaidAmount(e.target.value)} className="fact-input" style={{ width: 90 }} placeholder="Amount" />
-              <input id={`paid-date-${inv.id}`} type="date" value={paidDate} onChange={e => setPaidDate(e.target.value)} className="fact-input" style={{ width: 150 }} />
-              <button className="btn btn-green" onClick={() => {
-                const amt = Number(paidAmount.replace(/[$,]/g, ''))
-                if (!Number.isFinite(amt) || amt <= 0) return
-                props.onPatch(inv.id, { status: 'paid', paid_amount: amt, paid_at: new Date(`${paidDate}T12:00:00-05:00`).toISOString(), sequence_paused: true }, 'Marked paid. Follow-ups stopped.')
-              }}>Mark paid</button>
-            </div>
-          </>
-        )}
-        {inv.status === 'paid' && (
-          <p className="next-row">Paid {usd(inv.paid_amount ?? inv.amount)} on {shortDate(toEasternDate(inv.paid_at))}.{inv.paid_amount != null && inv.paid_amount < inv.amount ? <span className="bad-text"> Short {usd(inv.amount - inv.paid_amount)}.</span> : null}</p>
-        )}
-      </div>
-
-      <div className="detail-toggles">
-        <button className="linkish" onClick={() => setDetailsOpen(o => !o)}>{detailsOpen ? 'Hide' : 'Edit'} invoice &amp; documents</button>
-        <span className="muted"> · </span>
-        <button className="linkish" onClick={() => setMoreOpen(o => !o)}>{moreOpen ? 'Hide' : 'Show'} notes &amp; history</button>
-      </div>
-
-      {moreOpen && (
-        <div className="panel" style={{ marginBottom: 12 }}>
-          <div className="form">
-            <label>
-              Notes
-              <textarea id={`notes-${inv.id}`} rows={2} value={notes} onChange={e => setNotes(e.target.value)} onBlur={() => notes !== (inv.notes ?? '') && props.onPatch(inv.id, { notes }, 'Note saved')} placeholder="Who you spoke with, what they said" />
-            </label>
-          </div>
-          {(inv.status === 'sent' || inv.status === 'acknowledged' || inv.status === 'escalated') && (
-            <button className="btn btn-ghost" style={{ marginTop: 12 }} onClick={() => props.onPatch(inv.id, { sequence_paused: !inv.sequence_paused }, inv.sequence_paused ? 'Follow-ups resumed' : 'Follow-ups paused')}>
-              {inv.sequence_paused ? 'Resume follow-ups' : 'Pause follow-ups'}
-            </button>
+        <div className="d-status">
+          <span className="badge" style={{ background: dBg, color: dFg }}>{STATUS_LABEL[inv.status]}</span>
+          {inv.status === 'draft' && (
+            <button className="btn btn-ghost btn-sm" onClick={() => act({ status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 })}>Mark sent</button>
           )}
-          <h3 style={{ marginTop: 16 }}>Email history</h3>
-          {emails.length === 0
-            ? <p className="hint">No emails logged yet.</p>
-            : <ul className="log">{emails.map(e => <li key={e.id}><span className="mono">#{e.step}</span> {shortDate(toEasternDate(e.sent_at))} · {e.subject}{e.status !== 'sent' ? ` (${e.status})` : ''}</li>)}</ul>}
-          {inv.status !== 'paid' && inv.status !== 'void' && (
-            <button className="linkish danger" style={{ marginTop: 14 }} onClick={() => props.onPatch(inv.id, { status: 'void', sequence_paused: true }, 'Invoice voided')}>Void this invoice</button>
+          {inv.status === 'with_broker' && (
+            <>
+              <button className="btn btn-ghost btn-sm" onClick={() => act({ status: 'sent', sent_at: new Date().toISOString(), sequence_step: 1 })}>{BROKER_NAME} sent it</button>
+              <button className="linkish" onClick={() => act({ status: 'draft', broker_sent_at: null })}>Back to draft</button>
+            </>
           )}
+        </div>
+      </div>
+
+      {(inv.status === 'sent' || inv.status === 'acknowledged' || inv.status === 'escalated') && (
+        <div className="d-followup">
+          <div className="next-actions">
+            <input aria-label="Payment ETA" type="date" value={eta} onChange={e => setEta(e.target.value)} className="fact-input" style={{ width: 150 }} />
+            <button className="btn btn-ghost btn-sm" onClick={() => act({ status: 'acknowledged', acknowledged_at: inv.acknowledged_at ?? new Date().toISOString(), payment_eta: eta || null, sequence_paused: true })}>They responded</button>
+          </div>
+          <div className="next-actions">
+            <input aria-label="Amount paid" inputMode="decimal" value={paidAmount} onChange={e => setPaidAmount(e.target.value)} className="fact-input" style={{ width: 100 }} placeholder="Amount" />
+            <input aria-label="Date paid" type="date" value={paidDate} onChange={e => setPaidDate(e.target.value)} className="fact-input" style={{ width: 150 }} />
+            <button className="btn btn-green btn-sm" onClick={() => {
+              const amt = Number(paidAmount.replace(/[$,]/g, ''))
+              if (!Number.isFinite(amt) || amt <= 0) return setActionError('Enter the amount paid.')
+              act({ status: 'paid', paid_amount: amt, paid_at: new Date(`${paidDate}T12:00:00-05:00`).toISOString(), sequence_paused: true })
+            }}>Mark paid</button>
+          </div>
         </div>
       )}
+      {inv.status === 'paid' && (
+        <p className="d-paid">Paid {usd(inv.paid_amount ?? inv.amount)} on {shortDate(toEasternDate(inv.paid_at))}.{inv.paid_amount != null && inv.paid_amount < inv.amount ? <span className="bad-text"> Short {usd(inv.amount - inv.paid_amount)}.</span> : null}</p>
+      )}
+      {actionError && <p className="inline-error">{actionError}</p>}
 
-      {detailsOpen && (
-      <div className="detail-grid">
-        {/* Facts AP needs */}
-        <div className="panel">
-          <h3>Invoice</h3>
+      <div className="d-grid">
+        <section>
+          <h3 className="d-h">Invoice</h3>
           <dl className="facts">
-            <dt>Tenant</dt><dd>
-              <input
-                className="fact-input"
-                value={tenant}
-                onChange={e => setTenant(e.target.value)}
-                onBlur={() => {
-                  const v = tenant.trim()
-                  if (v && v !== inv.tenant_name) props.onPatch(inv.id, { tenant_name: v }, 'Tenant saved')
-                  else if (!v) setTenant(inv.tenant_name)
-                }}
-              />
-            </dd>
-            <dt>Unit</dt><dd>
-              <input
-                className="fact-input"
-                style={{ width: 100 }}
-                value={unit}
-                onChange={e => setUnit(e.target.value)}
-                onBlur={() => {
-                  const v = unit.trim() || 'n/a'
-                  if (v !== inv.unit_number) props.onPatch(inv.id, { unit_number: v }, 'Unit saved')
-                }}
-                placeholder="e.g. 307"
-              />
-            </dd>
+            <dt>Tenant</dt><dd><input className="fact-input" value={tenant} onChange={e => setTenant(e.target.value)} /></dd>
+            <dt>Unit</dt><dd><input className="fact-input" style={{ width: 100 }} value={unit} onChange={e => setUnit(e.target.value)} placeholder="e.g. 307" /></dd>
             <dt>Lease start</dt><dd>
               <input
-                className="fact-input"
-                type="date"
-                style={{ width: 150 }}
-                value={leaseStart ?? ''}
-                onChange={e => setLeaseStart(e.target.value)}
-                onBlur={() => {
-                  if (!leaseStart || leaseStart === inv.lease_start) return
-                  const newDue = addDays(leaseStart, 30)
-                  setDueDate(newDue)
-                  props.onPatch(inv.id, { lease_start: leaseStart, due_date: newDue }, 'Lease start saved — due date moved with it')
-                }}
+                className="fact-input" type="date" style={{ width: 150 }} value={leaseStart}
+                onChange={e => { const v = e.target.value; setLeaseStart(v); if (v) setDueDate(addDays(v, 30)) }}
               />
-              <MoveInPill leaseStart={leaseStart} today={today} />
+              <MoveInPill leaseStart={leaseStart || null} today={today} />
             </dd>
-            <dt>Lease term</dt><dd>
-              <input
-                className="fact-input"
-                type="number"
-                min={1}
-                style={{ width: 70 }}
-                value={leaseTerm}
-                onChange={e => setLeaseTerm(e.target.value)}
-                onBlur={() => {
-                  const n = parseInt(leaseTerm, 10)
-                  if (!Number.isFinite(n) || n <= 0) { setLeaseTerm(String(inv.lease_term_months)); return }
-                  if (n !== inv.lease_term_months) props.onPatch(inv.id, { lease_term_months: n }, 'Lease term saved')
-                }}
-              /> months
-            </dd>
+            <dt>Lease term</dt><dd><input className="fact-input" type="number" min={1} style={{ width: 70 }} value={leaseTerm} onChange={e => setLeaseTerm(e.target.value)} /> months</dd>
             <dt>Bill to</dt><dd>
               <div className="bill-to">
-                <input
-                  className="fact-input"
-                  value={buildingName}
-                  onChange={e => setBuildingName(e.target.value)}
-                  onBlur={() => {
-                    const v = buildingName.trim()
-                    if (v && v !== inv.building_name) props.onPatch(inv.id, { building_name: v }, 'Building saved')
-                    else if (!v) setBuildingName(inv.building_name)
-                  }}
-                />
-                <input
-                  className="fact-input"
-                  value={buildingAddress}
-                  onChange={e => setBuildingAddress(e.target.value)}
-                  onBlur={() => {
-                    const v = buildingAddress.trim()
-                    if (v !== (inv.building_address ?? '')) props.onPatch(inv.id, { building_address: v || null }, 'Address saved')
-                  }}
-                  placeholder="Address (optional)"
-                />
+                <input className="fact-input" value={buildingName} onChange={e => setBuildingName(e.target.value)} />
+                <input className="fact-input" value={buildingAddress} onChange={e => setBuildingAddress(e.target.value)} placeholder="Address (optional)" />
               </div>
             </dd>
-            <dt>Amount</dt><dd>
-              <input
-                className="fact-input"
-                style={{ width: 110 }}
-                inputMode="decimal"
-                value={amount}
-                onChange={e => setAmount(e.target.value)}
-                onBlur={() => {
-                  const n = Number(amount.replace(/[$,]/g, ''))
-                  if (!Number.isFinite(n) || n <= 0) { setAmount(String(inv.amount)); return }
-                  if (n !== inv.amount) props.onPatch(inv.id, { amount: n }, 'Amount saved')
-                }}
-              />
-            </dd>
-            <dt>Invoice date</dt><dd>
-              <input
-                className="fact-input"
-                type="date"
-                style={{ width: 150 }}
-                value={invoiceDate ?? ''}
-                onChange={e => setInvoiceDate(e.target.value)}
-                onBlur={() => {
-                  if (invoiceDate && invoiceDate !== inv.invoice_date) props.onPatch(inv.id, { invoice_date: invoiceDate }, 'Invoice date saved')
-                }}
-              />
-            </dd>
-            <dt>Due</dt><dd>
-              <input
-                className="fact-input"
-                type="date"
-                style={{ width: 150 }}
-                value={dueDate ?? ''}
-                onChange={e => setDueDate(e.target.value)}
-                onBlur={() => {
-                  if (dueDate && dueDate !== inv.due_date) props.onPatch(inv.id, { due_date: dueDate }, 'Due date saved')
-                }}
-              />
-            </dd>
+            <dt>Amount</dt><dd><input className="fact-input" style={{ width: 120 }} inputMode="decimal" value={amount} onChange={e => setAmount(e.target.value)} /></dd>
+            <dt>Invoice date</dt><dd><input className="fact-input" type="date" style={{ width: 150 }} value={invoiceDate} onChange={e => setInvoiceDate(e.target.value)} /></dd>
+            <dt>Due</dt><dd><input className="fact-input" type="date" style={{ width: 150 }} value={dueDate} onChange={e => setDueDate(e.target.value)} /></dd>
           </dl>
-          {pdf && <button className="btn btn-ghost" onClick={() => props.onOpenFile(pdf.storage_path)}>View invoice PDF</button>}
-          {pdf && inv.pdf_stale && <p className="hint bad-text">Deal details changed since this PDF was made. Regenerate before it goes to {BROKER_NAME}.</p>}
-          {pdf && <button className={`btn ${inv.pdf_stale ? 'btn-dark' : 'btn-ghost'}`} onClick={() => props.onRegen(inv)}>Regenerate PDF</button>}
-        </div>
+          {pdf && inv.pdf_stale && <p className="hint bad-text">Details changed since this PDF was made. Regenerate it before sending.</p>}
+          {pdf && (
+            <div className="row-gap">
+              <button className="btn btn-ghost btn-sm" onClick={() => props.onOpenFile(pdf.storage_path)}>View invoice PDF</button>
+              <button className={`btn btn-sm ${inv.pdf_stale ? 'btn-dark' : 'btn-ghost'}`} disabled={busy === `regen-${inv.id}`} onClick={() => props.onRegen(inv)}>{busy === `regen-${inv.id}` ? 'Regenerating…' : 'Regenerate PDF'}</button>
+            </div>
+          )}
+        </section>
 
-        {/* Send checklist */}
-        <div className="panel">
-          <h3>Ready to send {ready ? <span className="chip chip-ready">Ready</span> : <span className="chip chip-todo">Not yet</span>}</h3>
-          <ul className="checks">
-            {checks.map(c => (
-              <li key={c.label} className={c.ok ? 'ok' : 'bad'}>
-                <span className="tick">{c.ok ? '✓' : '•'}</span>
-                {c.label}{c.na ? <span className="muted"> · not required</span> : null}
-              </li>
-            ))}
-          </ul>
-          <label className="toggle">
-            <input type="checkbox" checked={inv.broker_reg_required} onChange={e => props.onPatch(inv.id, { broker_reg_required: e.target.checked }, e.target.checked ? 'Broker registration required' : 'Broker registration not required')} />
-            Broker registration required for this deal
-          </label>
+        <section>
+          <h3 className="d-h">Accounts payable</h3>
+          {!inv.ap_email && apContact?.ap_email && <p className="hint">{inv.building_name}’s saved AP contact is filled in. Save to use it on this invoice.</p>}
+          <div className="form">
+            <label>AP email<input type="email" inputMode="email" autoComplete="off" value={ap.email} onChange={e => setAp({ ...ap, email: e.target.value })} placeholder="ap@building.com" /></label>
+            <label>CC <span className="muted">(optional, comma separated)</span><input value={ap.cc} onChange={e => setAp({ ...ap, cc: e.target.value })} placeholder="manager@building.com" /></label>
+            <div className="two">
+              <label>Contact name<input value={ap.name} onChange={e => setAp({ ...ap, name: e.target.value })} /></label>
+              <label>Phone<input type="tel" value={ap.phone} onChange={e => setAp({ ...ap, phone: e.target.value })} /></label>
+            </div>
+            {inv.building_id && (
+              <label className="toggle">
+                <input type="checkbox" checked={ap.saveToBuilding} onChange={e => setAp({ ...ap, saveToBuilding: e.target.checked })} />
+                Save as {inv.building_name}’s AP contact for future invoices
+              </label>
+            )}
+          </div>
+        </section>
+      </div>
 
+      <section className="d-sec">
+        <h3 className="d-h">Checklist &amp; documents <span className={`chip ${ready ? 'chip-ready' : 'chip-todo'}`}>{ready ? 'Ready to send' : `Missing: ${missing.join(', ')}`}</span></h3>
+        <ul className="checks checks-row">
+          {checks.map(c => (
+            <li key={c.label} className={c.ok ? 'ok' : 'bad'}>
+              <span className="tick">{c.ok ? '✓' : '•'}</span>
+              {c.label}{c.na ? <span className="muted"> · not required</span> : null}
+            </li>
+          ))}
+        </ul>
+        <label className="toggle">
+          <input type="checkbox" checked={inv.broker_reg_required} onChange={e => act({ broker_reg_required: e.target.checked })} />
+          Broker registration required for this deal
+        </label>
+        {others.length > 0 && (
           <div className="uploads">
             {others.map(a => (
               <div key={a.id} className="file">
@@ -1080,53 +997,50 @@ function InvoiceDetail(props: {
                 <button className="linkish danger" onClick={() => props.onRemove(a)}>Remove</button>
               </div>
             ))}
-            <div className="row-gap">
-              <label className="btn btn-ghost">
-                {busy === `up-${inv.id}` ? 'Uploading…' : '+ Broker registration'}
-                <input type="file" accept="image/*,application/pdf,.pdf,.heic" hidden onChange={e => { const f = e.target.files?.[0]; if (f) props.onUpload(inv, f, 'broker_reg'); e.target.value = '' }} />
-              </label>
-              <label className="btn btn-ghost">
-                + Other file
-                <input type="file" accept="image/*,application/pdf,.pdf,.heic" hidden onChange={e => { const f = e.target.files?.[0]; if (f) props.onUpload(inv, f, 'other'); e.target.value = '' }} />
-              </label>
-            </div>
-            <p className="hint">On iPhone: AirDrop the photo, then tap the button and pick it from Photos or Files.</p>
           </div>
+        )}
+        <div className="row-gap" style={{ marginTop: 10 }}>
+          <label className="btn btn-ghost btn-sm">
+            {busy === `up-${inv.id}` ? 'Uploading…' : '+ Broker registration'}
+            <input type="file" accept="image/*,application/pdf,.pdf,.heic" hidden onChange={e => { const f = e.target.files?.[0]; if (f) props.onUpload(inv, f, 'broker_reg'); e.target.value = '' }} />
+          </label>
+          <label className="btn btn-ghost btn-sm">
+            + Other file
+            <input type="file" accept="image/*,application/pdf,.pdf,.heic" hidden onChange={e => { const f = e.target.files?.[0]; if (f) props.onUpload(inv, f, 'other'); e.target.value = '' }} />
+          </label>
         </div>
+      </section>
 
-        {/* AP contact */}
-        <div className="panel">
-          <h3>Accounts payable</h3>
-          {apSuggested && <p className="hint">Saved contact for {inv.building_name} is filled in. Tap Save to use it.</p>}
-          <form className="form" onSubmit={e => { e.preventDefault(); props.onSaveAp(inv, ap) }}>
-            <label>AP email<input id={`ap-email-${inv.id}`} type="email" inputMode="email" autoComplete="off" required value={ap.email} onChange={e => setAp({ ...ap, email: e.target.value })} placeholder="ap@building.com" /></label>
-            <label>CC <span className="muted">(leasing manager, optional, comma separated)</span><input id={`ap-cc-${inv.id}`} value={ap.cc} onChange={e => setAp({ ...ap, cc: e.target.value })} placeholder="manager@building.com" /></label>
-            <div className="two">
-              <label>Contact name<input id={`ap-name-${inv.id}`} value={ap.name} onChange={e => setAp({ ...ap, name: e.target.value })} /></label>
-              <label>Phone<input id={`ap-phone-${inv.id}`} type="tel" value={ap.phone} onChange={e => setAp({ ...ap, phone: e.target.value })} /></label>
-            </div>
-            {inv.building_id && (
-              <label className="toggle">
-                <input type="checkbox" checked={ap.saveToBuilding} onChange={e => setAp({ ...ap, saveToBuilding: e.target.checked })} />
-                Save as {inv.building_name}'s AP contact for future invoices
-              </label>
-            )}
-            <div className="ap-actions" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button className="btn btn-dark" type="submit" disabled={busy === `ap-${inv.id}`}>{busy === `ap-${inv.id}` ? 'Saving…' : 'Save AP contact'}</button>
-              {ap.email && (
-                <a
-                  className="btn btn-ghost"
-                  href={`mailto:${ap.email}${ap.cc ? `?cc=${encodeURIComponent(ap.cc)}&` : '?'}subject=${encodeURIComponent(buildApEmailText(inv).subject)}&body=${encodeURIComponent(buildApEmailText(inv).body)}`}
-                >
-                  Get template for email
-                </a>
-              )}
-            </div>
-          </form>
-        </div>
+      <section className="d-sec">
+        <h3 className="d-h">Notes</h3>
+        <textarea className="notes-area" rows={3} value={notes} onChange={e => setNotes(e.target.value)} placeholder="Who you spoke with, what they said" />
+      </section>
 
-      </div>
+      <section className="d-sec">
+        <h3 className="d-h">Email history</h3>
+        {emails.length === 0
+          ? <p className="hint">No emails sent yet.</p>
+          : <ul className="log">{emails.map(e => <li key={e.id}><span className="mono">#{e.step}</span> {shortDate(toEasternDate(e.sent_at))} · {e.subject}{e.status !== 'sent' ? ` (${e.status})` : ''}</li>)}</ul>}
+        {(inv.status === 'sent' || inv.status === 'acknowledged' || inv.status === 'escalated') && (
+          <button className="btn btn-ghost btn-sm" style={{ marginTop: 10 }} onClick={() => act({ sequence_paused: !inv.sequence_paused })}>
+            {inv.sequence_paused ? 'Resume follow-ups' : 'Pause follow-ups'}
+          </button>
+        )}
+      </section>
+
+      {inv.status !== 'paid' && inv.status !== 'void' && (
+        <section className="d-sec">
+          <button className="linkish danger" onClick={() => { if (confirm('Void this invoice? It stops all follow-ups.')) act({ status: 'void', sequence_paused: true }) }}>Void this invoice</button>
+        </section>
       )}
+
+      <div className="save-bar">
+        {saveError
+          ? <span className="inline-error" role="alert">{saveError}</span>
+          : <span className={`saved-note ${savedFlash ? 'show' : ''}`} role="status">{savedFlash ? 'Saved' : ''}</span>}
+        {apEmailValid && <a className="btn btn-ghost" href={mailto}>Get template for email</a>}
+        <button className="btn btn-dark btn-save" disabled={!dirty || saving} onClick={save}>{saving ? 'Saving…' : 'Save'}</button>
+      </div>
     </div>
   )
 }
@@ -1197,16 +1111,35 @@ const css = `
 /* Slide-over drawer, replaces the inline expand row. */
 .scrim { position:fixed; inset:0; background:rgba(17,17,17,.35); opacity:0; pointer-events:none; transition:opacity .2s ease; z-index:40; }
 .scrim.open { opacity:1; pointer-events:auto; }
-.drawer { position:fixed; top:0; right:0; bottom:0; width:min(460px, 100vw); background:#fff; box-shadow:-12px 0 32px rgba(0,0,0,.14); transform:translateX(100%); transition:transform .25s ease; z-index:50; overflow-y:auto; }
+.drawer { position:fixed; top:0; right:0; bottom:0; width:min(680px, 100vw); background:#fff; box-shadow:-12px 0 32px rgba(0,0,0,.14); transform:translateX(100%); transition:transform .25s ease; z-index:50; overflow-y:auto; }
 .drawer.open { transform:translateX(0); }
-.drawer-close { position:fixed; top:20px; right:calc(min(460px, 100vw) - 56px); width:36px; height:36px; border-radius:50%; border:1px solid ${C.border}; background:#fff; display:flex; align-items:center; justify-content:center; font-size:20px; line-height:1; cursor:pointer; color:${C.ink}; z-index:51; }
+.drawer-close { position:fixed; top:20px; right:calc(min(680px, 100vw) - 56px); width:36px; height:36px; border-radius:50%; border:1px solid ${C.border}; background:#fff; display:flex; align-items:center; justify-content:center; font-size:20px; line-height:1; cursor:pointer; color:${C.ink}; z-index:51; }
 .drawer-close:hover { background:${C.bg}; }
-.drawer-body { padding:76px 28px 40px; }
+.drawer-body { padding:76px 32px 0; }
 .d-head { display:flex; align-items:center; gap:14px; }
 .d-avatar { flex:none; width:48px; height:48px; border-radius:50%; display:flex; align-items:center; justify-content:center; font-weight:700; font-size:16px; }
 .d-name { font-size:18px; font-weight:800; letter-spacing:-0.01em; color:${C.ink}; }
 .d-building { font-size:13px; color:${C.muted}; margin-top:2px; }
-.d-amount-row { display:flex; align-items:center; justify-content:space-between; margin:18px 0 22px; }
+.d-amount-row { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin:18px 0 14px; }
+.d-status { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.btn-sm { padding:7px 14px; font-size:12.5px; }
+.d-followup { display:flex; flex-direction:column; gap:8px; margin-bottom:12px; }
+.d-paid { font-size:13px; margin:0 0 12px; }
+.inline-error { color:${C.red}; font-size:12.5px; font-weight:600; margin:0 0 8px; }
+.d-grid { display:grid; grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr); gap:28px; margin-top:22px; padding-top:22px; border-top:1px solid ${C.border}; }
+.d-sec { margin-top:22px; padding-top:20px; border-top:1px solid ${C.border}; }
+.d-h { font-size:11px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:${C.faint}; margin:0 0 12px; display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.d-h .chip { text-transform:none; letter-spacing:0; }
+.checks.checks-row { flex-direction:row; flex-wrap:wrap; gap:8px 20px; }
+.notes-area { width:100%; font:13px "Inter",sans-serif; padding:10px 12px; border:1px solid ${C.border}; border-radius:10px; resize:vertical; color:${C.text}; }
+.notes-area:focus { outline:none; border-color:${C.pink}; }
+.save-bar { position:sticky; bottom:0; display:flex; align-items:center; justify-content:flex-end; gap:10px; flex-wrap:wrap; margin:26px -32px 0; padding:14px 32px calc(14px + env(safe-area-inset-bottom,0px)); background:#fff; border-top:1px solid ${C.border}; }
+.save-bar .inline-error, .save-bar .saved-note { margin:0 auto 0 0; }
+.saved-note { font-size:12.5px; font-weight:600; color:${C.green}; opacity:0; transition:opacity .2s ease; }
+.saved-note.show { opacity:1; }
+.btn-save { min-width:96px; }
+.btn-save:disabled { opacity:.35; cursor:default; filter:none; }
+@media (max-width:720px){ .d-grid { grid-template-columns:1fr; gap:22px; } .drawer-body { padding:76px 20px 0; } .save-bar { margin:26px -20px 0; padding-left:20px; padding-right:20px; } }
 .d-amount { font-size:24px; font-weight:800; letter-spacing:-0.02em; color:${C.ink}; }
 @media (prefers-reduced-motion: reduce){ .scrim, .drawer, .inv-card { transition:none; } }
 .ar-split { display:flex; flex-wrap:wrap; gap:16px; align-items:baseline; background:#fff; border:1px solid ${C.border}; border-radius:12px; padding:10px 14px; margin-bottom:12px; font-size:13px; color:${C.text}; }
