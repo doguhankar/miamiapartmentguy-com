@@ -61,6 +61,18 @@ export async function POST(request: NextRequest) {
       .upload(path, pdf, { contentType: 'application/pdf', upsert: true })
     if (uploadError) throw new Error(`PDF upload failed: ${uploadError.message}`)
 
+    // Point the invoice's PDF attachment at the fresh file. The path follows agent_id, so after a
+    // reassignment (or a lost row) the old record is wrong or missing; replace it either way.
+    await admin.from('invoice_attachments').delete().eq('invoice_id', invoiceId).eq('kind', 'invoice_pdf')
+    const { error: attError } = await admin.from('invoice_attachments').insert({
+      invoice_id: invoiceId,
+      kind: 'invoice_pdf',
+      storage_path: path,
+      file_name: `${inv.invoice_number}.pdf`,
+      uploaded_by: 'system',
+    })
+    if (attError) throw new Error(`Attachment record failed: ${attError.message}`)
+
     // Update building_address on the invoice row too, and clear the out-of-date flag
     await admin.from('invoices').update({ building_address: buildingAddress }).eq('id', invoiceId)
 
