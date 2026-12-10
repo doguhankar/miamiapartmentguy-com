@@ -55,8 +55,8 @@ export async function POST(request: NextRequest) {
 
   // --- Agent ---
   const agent = await resolveInvoiceAgent(admin, inv.agent_id)
-  // The email is sent by whoever clicked Send (Don on Seb's deal goes out from don@);
-  // the invoice PDF keeps the deal owner's details.
+  // The email goes out from whoever clicked Send (Don on Seb's deal sends from don@),
+  // but the signature and invoice PDF always carry the deal owner's details.
   const senderAgent = INVOICE_AGENTS[email] ?? agent
 
   // --- Build / fetch PDF ---
@@ -120,7 +120,7 @@ export async function POST(request: NextRequest) {
     invoiceNumber,
     dueDate: inv.due_date,
     hasBrokerReg: !!brokerRegBuffer,
-    agent: senderAgent,
+    agent,
   })
 
   // Build attachment list
