@@ -1,6 +1,6 @@
 "use client"
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { computeCommission } from '@/lib/lead-commission'
 
@@ -126,6 +126,7 @@ export default function AgentLeadDossier({
   onDealChange,
   onLeadClosed,
   onGenerateInvoice,
+  extraActions,
 }: {
   lead: DossierLead
   onClose: () => void
@@ -144,6 +145,7 @@ export default function AgentLeadDossier({
   onDealChange: (patch: Partial<Deal>) => void
   onLeadClosed: (deal: Deal, closed: { commission_actual: number | null; closed_at: string }) => void
   onGenerateInvoice: () => void
+  extraActions?: ReactNode
 }) {
   const [buildings, setBuildings] = useState<Building[]>([])
   const [query, setQuery] = useState('')
@@ -394,6 +396,7 @@ export default function AgentLeadDossier({
               </div>
             </div>
             <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+              {extraActions}
               <button
                 onClick={onMarkContacted}
                 disabled={spokeWithLoading}

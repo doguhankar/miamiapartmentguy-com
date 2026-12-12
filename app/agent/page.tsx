@@ -5,6 +5,7 @@ export const dynamic = 'force-dynamic'
 import { useState, useCallback, useEffect, useRef } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import AgentLeadDossier from '@/components/agent-lead-dossier'
+import AgentTransferLead from '@/components/agent-transfer-lead'
 
 interface Lead {
   id: string
@@ -1445,6 +1446,22 @@ export default function AgentPage() {
             }}
             onLeadClosed={(deal, closed) => updateLead(selectedLead.id, { deal, column: 'applied', stage: 'Closed Won', commission_actual: closed.commission_actual ?? 0, closed_at: closed.closed_at })}
             onGenerateInvoice={() => generateInvoice(selectedLead.id)}
+            extraActions={
+              <AgentTransferLead
+                leadId={selectedLead.id}
+                leadName={`${selectedLead.first ?? ''} ${selectedLead.last ?? ''}`.trim() || 'this lead'}
+                currentAgentId={null}
+                viewerEmail={user?.email}
+                onDone={(done) => {
+                  setLeads(prev => prev.filter(l => String(l.id) !== String(done.leadId)))
+                  setSelectedLead(null)
+                  const inv = done.invoicesMoved > 0 ? ` · ${done.invoicesMoved} invoice${done.invoicesMoved === 1 ? '' : 's'} moved` : ''
+                  const pdf = done.pdfFailures > 0 ? ` · ${done.pdfFailures} PDF${done.pdfFailures === 1 ? '' : 's'} need Regenerate in Invoices` : ''
+                  showToast(`Transferred to ${done.toName}${inv}${pdf}`)
+                }}
+                onError={showToast}
+              />
+            }
           />
         )}
       </div>
