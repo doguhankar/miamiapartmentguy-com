@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { computeCommission } from '@/lib/lead-commission'
 
@@ -92,8 +92,9 @@ export default function AgentLeadDossier({
   onDealChange,
   onLeadClosed,
   onGenerateInvoice,
+  extraActions,
   onNotesSaved,
-}: {
+  }: {
   lead: DossierLead
   onClose: () => void
   onUpdate: (updates: Partial<DossierLead>) => void
@@ -111,6 +112,7 @@ export default function AgentLeadDossier({
   onDealChange: (deal: Deal) => void
   onLeadClosed: (deal: Deal, closed: { commission_actual: number | null; closed_at: string }) => void
   onGenerateInvoice: () => void
+  extraActions?: ReactNode
   onNotesSaved: (notes: string, updatedAt: string) => void
 }) {
   const [buildings, setBuildings] = useState<Building[]>([])
@@ -312,9 +314,10 @@ export default function AgentLeadDossier({
                 {spokeWithError && <div style={{ color: '#D9534F', fontSize: 12, marginTop: 4 }}>{spokeWithError}</div>}
               </div>
             </div>
-            <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
-              <button
-                onClick={onMarkContacted}
+<div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+  {extraActions}
+  <button
+  onClick={onMarkContacted}
                 disabled={spokeWithLoading}
                 style={{ border: 0, borderRadius: 999, padding: '8px 14px', background: '#E7F7F1', color: '#0F6E56', cursor: spokeWithLoading ? 'wait' : 'pointer', fontSize: 12.5, fontWeight: 600, opacity: spokeWithLoading ? 0.6 : 1 }}
               >
