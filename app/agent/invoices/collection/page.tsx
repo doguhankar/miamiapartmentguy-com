@@ -5,6 +5,11 @@ export const dynamic = 'force-dynamic'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import {
+  AUTOMATION_ENABLED, CADENCE_DECIDED, CADENCE_DEFAULT, CADENCE_OPTIONS,
+  ESCALATION_LADDER, followupState,
+} from '@/lib/collections-followup'
+import type { ThreadMessage } from '@/lib/gmail-read'
+import {
   AGING_BUCKETS, AGING_LABEL, OUTSTANDING_STATUSES_LABEL,
   agingBucket, commitmentState, dueDateNote, daysPastDue, groupByAccount,
   isDueDateVerified, isOutstanding, isPastDue, outstandingBalance, summarize, todayEastern,
@@ -49,6 +54,12 @@ type EmailLog = {
   to_emails: string[]; cc_emails: string[] | null; status: string
   sent_at: string | null; gmail_message_id: string | null; error_message: string | null
 }
+type ThreadState =
+  | { status: 'loading' }
+  | { status: 'ok'; messages: ThreadMessage[]; mailbox: string; replyCount: number }
+  | { status: 'unavailable'; code: string; message: string }
+  | { status: 'error'; message: string }
+
 type AuthStatus = 'loading' | 'idle' | 'denied' | 'approved'
 type View = 'invoices' | 'debtors' | 'commitments'
 type LoadState = 'idle' | 'loading' | 'ready' | 'error'
@@ -75,6 +86,8 @@ export default function CollectionsPage() {
   const [drawer, setDrawer] = useState<{ kind: 'invoice'; id: number } | { kind: 'account'; key: string } | null>(null)
   const [preview, setPreview] = useState<{ title: string; body: string; recipients: string[]; lines: string[] } | null>(null)
   const [toast, setToast] = useState<string | null>(null)
+  // Conversations are fetched per invoice when a drawer opens, and cached for the session.
+  const [threads, setThreads] = useState<Record<number, ThreadState>>({})
 
   const showToast = (m: string) => { setToast(m); setTimeout(() => setToast(null), 3400) }
 
@@ -146,6 +159,35 @@ export default function CollectionsPage() {
     })
     return () => { subscription?.unsubscribe() }
   }, [load])
+
+  const loadThread = useCallback(async (invoiceId: number) => {
+    const sb = sbRef.current
+    if (!sb) return
+    setThreads(t => (t[invoiceId]?.status === 'ok' ? t : { ...t, [invoiceId]: { status: 'loading' } }))
+    const { data: { session } } = await sb.auth.getSession()
+    const token = session?.access_token
+    if (!token) {
+      setThreads(t => ({ ...t, [invoiceId]: { status: 'error', message: 'Session expired — reload the page.' } }))
+      return
+    }
+    try {
+      const res = await fetch(`/api/collections/thread?invoiceId=${invoiceId}`, {
+        headers: { authorization: `Bearer ${token}` },
+      })
+      const json = await res.json()
+      if (json.code === 'OK') {
+        setThreads(t => ({ ...t, [invoiceId]: { status: 'ok', messages: json.messages ?? [], mailbox: json.mailbox, replyCount: json.replyCount ?? 0 } }))
+      } else {
+        setThreads(t => ({ ...t, [invoiceId]: { status: 'unavailable', code: json.code, message: json.message ?? 'Conversation unavailable' } }))
+      }
+    } catch (err) {
+      setThreads(t => ({ ...t, [invoiceId]: { status: 'error', message: err instanceof Error ? err.message : 'Request failed' } }))
+    }
+  }, [])
+
+  useEffect(() => {
+    if (drawer?.kind === 'invoice' && !threads[drawer.id]) loadThread(drawer.id)
+  }, [drawer, threads, loadThread])
 
   // ── derived ────────────────────────────────────────────────────────────────
   const scoped = useMemo(
@@ -450,6 +492,55 @@ export default function CollectionsPage() {
               ))}
             </div>
           </section>
+          <section className="panel pad">
+            <h2>Follow-up rules</h2>
+            <p className="sub">
+              What drives a chase email on an overdue invoice. {AUTOMATION_ENABLED
+                ? 'Automation is ON.'
+                : 'Automation is OFF — nothing here runs on its own, and no cron job exists. This is the rule, written down, so it can be reviewed before it is switched on.'}
+            </p>
+
+            <h3 className="rulehead">Who gets added as an invoice ages</h3>
+            <p className="muted">Taken from the sequence actually run by hand on Flow Wynwood between 10 and 15 December, not invented.</p>
+            <div className="tablewrap">
+              <table>
+                <thead><tr><th>When</th><th>Stage</th><th>Who joins the thread</th><th>What it says</th></tr></thead>
+                <tbody>
+                  {ESCALATION_LADDER.map(r => (
+                    <tr key={r.stage} style={{ cursor: 'default' }}>
+                      <td>{r.dayOffset === 0 ? 'Due date' : `+${r.dayOffset} days`}</td>
+                      <td><span className="badge">{r.label}</span></td>
+                      <td>{r.addsRecipients}</td>
+                      <td>{r.intent}{r.requiresApproval && <div className="muted flag">Needs broker approval</div>}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <h3 className="rulehead">How often messages go out</h3>
+            {!CADENCE_DECIDED && (
+              <div className="notice warn">
+                <b>Not decided yet.</b> Two options are written down; neither is running. The current placeholder
+                is &quot;{CADENCE_OPTIONS[CADENCE_DEFAULT].label}&quot;.
+              </div>
+            )}
+            <ul className="plain">
+              {(Object.keys(CADENCE_OPTIONS) as (keyof typeof CADENCE_OPTIONS)[]).map(k => (
+                <li key={k}>
+                  <b>{CADENCE_OPTIONS[k].label}</b>{k === CADENCE_DEFAULT && <span className="badge tiny">current placeholder</span>}
+                  <div className="muted">{CADENCE_OPTIONS[k].description}</div>
+                </li>
+              ))}
+            </ul>
+
+            <h3 className="rulehead">What stops a chase</h3>
+            <ul className="plain">
+              <li>Payment recorded.<div className="muted">Follow-up ends.</div></li>
+              <li>Due date not confirmed against the building agreement.<div className="muted">No clock starts, so no chase — which is why every invoice sits here today.</div></li>
+              <li>Status is not sent, acknowledged or in collections.<div className="muted">Drafts and invoices with the broker are never chased.</div></li>
+            </ul>
+          </section>
         </div>
 
         <aside className="panel pad">
@@ -492,6 +583,7 @@ export default function CollectionsPage() {
 
             {drawerInvoice && <InvoiceDrawer inv={drawerInvoice} emails={emails.filter(e => e.invoice_id === drawerInvoice.id)}
               commitments={commitments.filter(c => c.invoice_id === drawerInvoice.id)} today={today}
+              thread={threads[drawerInvoice.id]} onRetryThread={() => loadThread(drawerInvoice.id)}
               onPreview={() => previewMessage(drawerInvoice)} />}
 
             {drawerAccount && <AccountDrawer group={drawerAccount} invoices={drawerAccount.invoiceIds.map(id => invoiceById.get(id)!).filter(Boolean)}
@@ -526,12 +618,13 @@ export default function CollectionsPage() {
 }
 
 // ── drawers ──────────────────────────────────────────────────────────────────
-function InvoiceDrawer({ inv, emails, commitments, today, onPreview }: {
-  inv: CollectionInvoice; emails: EmailLog[]; commitments: Commitment[]; today: string; onPreview: () => void
+function InvoiceDrawer({ inv, emails, commitments, today, thread, onRetryThread, onPreview }: {
+  inv: CollectionInvoice; emails: EmailLog[]; commitments: Commitment[]; today: string
+  thread: ThreadState | undefined; onRetryThread: () => void; onPreview: () => void
 }) {
   const verified = isDueDateVerified(inv)
   const d = daysPastDue(inv, today)
-  const sent = emails.filter(e => e.status === 'sent')
+  const follow = followupState(inv, today)
   return (
     <>
       <div className="grid">
@@ -557,6 +650,19 @@ function InvoiceDrawer({ inv, emails, commitments, today, onPreview }: {
         </div>
       )}
 
+      <h3>Follow-up logic</h3>
+      <div className={`notice ${follow.applicable ? '' : 'warn'}`}>
+        <b>{follow.applicable ? 'Would apply:' : 'Not chased:'}</b> {follow.reason}
+        {follow.nextStage && follow.nextDate && (
+          <div className="muted" style={{ marginTop: 6 }}>
+            Next rung: <b>{follow.nextStage.label}</b> on {shortDate(follow.nextDate)} — adds {follow.nextStage.addsRecipients.toLowerCase()}.
+          </div>
+        )}
+        <div className="muted" style={{ marginTop: 6 }}>
+          {AUTOMATION_ENABLED ? 'Automation is on.' : 'Automation is off, so nothing sends on its own. This describes what the rule would do.'}
+        </div>
+      </div>
+
       <h3>Actions</h3>
       <div className="row">
         <button className="btn primary" onClick={onPreview}>Preview message</button>
@@ -578,33 +684,92 @@ function InvoiceDrawer({ inv, emails, commitments, today, onPreview }: {
         </>
       )}
 
-      <h3>Communication history</h3>
-      {emails.length === 0
-        ? <div className="state small">
-            No email is recorded against this invoice.
-            {inv.status === 'sent' && ' The invoice is marked sent, so it was either sent outside CasaOS and not logged, or never sent at all. Worth confirming before chasing payment.'}
+      <h3>Conversation</h3>
+      {!thread && <div className="state small">Opening conversation…</div>}
+      {thread?.status === 'loading' && <div className="state small">Loading the full thread from Gmail…</div>}
+
+      {thread?.status === 'unavailable' && (
+        <>
+          <div className={`notice ${thread.code === 'GMAIL_SCOPE_MISSING' ? 'warn' : 'bad'}`}>
+            <b>{thread.code === 'GMAIL_SCOPE_MISSING' ? 'Gmail read access not granted.' : 'Conversation unavailable.'}</b> {thread.message}
           </div>
-        : <div className="timeline">
-            {emails.map(e => (
-              <div className="event" key={e.id}>
-                <strong>{e.status === 'sent' ? `Email sent · step ${e.step}` : `Email ${e.status} · step ${e.step}`}</strong>
-                <p>
-                  {stamp(e.sent_at)}<br />
-                  To: {e.to_emails.join(', ')}
-                  {e.cc_emails?.length ? <><br />Cc: {e.cc_emails.join(', ')}</> : null}
-                  <br />{e.subject}
-                  {e.error_message && <><br /><span className="err">{e.error_message}</span></>}
-                </p>
-                <p className="muted small">
-                  {e.gmail_message_id
-                    ? 'Handed to Gmail successfully. Delivery to the recipient and whether it was read are not tracked.'
-                    : 'No provider message id recorded.'}
-                </p>
+          <p className="muted small">Showing what CasaOS recorded sending instead. Replies from the building are not in this list.</p>
+          <SentLog emails={emails} inv={inv} />
+        </>
+      )}
+
+      {thread?.status === 'error' && (
+        <>
+          <div className="notice bad"><b>Could not load the conversation.</b> {thread.message} <button className="link" onClick={onRetryThread}>Retry</button></div>
+          <SentLog emails={emails} inv={inv} />
+        </>
+      )}
+
+      {thread?.status === 'ok' && (
+        thread.messages.length === 0
+          ? <div className="state small">The thread exists but has no readable messages.</div>
+          : <>
+              <p className="muted small">
+                {thread.messages.length} message{thread.messages.length === 1 ? '' : 's'} · {thread.replyCount} from the building · mailbox {thread.mailbox}
+              </p>
+              {thread.replyCount === 0 && (
+                <div className="notice warn"><b>No reply yet.</b> Every message in this thread is ours.</div>
+              )}
+              <div className="thread">
+                {thread.messages.map(m => (
+                  <article key={m.id} className={`msg ${m.direction}`}>
+                    <header>
+                      <span className={`badge ${m.direction === 'inbound' ? 'green' : ''}`}>
+                        {m.direction === 'inbound' ? 'From building' : 'From us'}
+                      </span>
+                      <strong>{m.fromName ?? m.from}</strong>
+                      <span className="muted">{stamp(m.date)}</span>
+                    </header>
+                    <div className="muted recips">
+                      To {m.to.join(', ') || '—'}{m.cc.length ? ` · Cc ${m.cc.join(', ')}` : ''}
+                    </div>
+                    <p className="msgbody">{m.body || <span className="muted">(no text body)</span>}</p>
+                    {m.attachments.length > 0 && (
+                      <div className="muted">Attached: {m.attachments.map(a => a.filename).join(', ')}</div>
+                    )}
+                    {m.quoted && (
+                      <details className="quoted"><summary>Earlier messages quoted below</summary><pre className="pre">{m.quoted}</pre></details>
+                    )}
+                  </article>
+                ))}
               </div>
-            ))}
-          </div>}
-      {sent.length > 0 && <p className="muted small">Last recorded send {stamp(sent[sent.length - 1].sent_at)}.</p>}
+            </>
+      )}
     </>
+  )
+}
+
+// What CasaOS recorded sending. Used as the fallback when the live thread cannot be read,
+// so the drawer never silently shows nothing.
+function SentLog({ emails, inv }: { emails: EmailLog[]; inv: CollectionInvoice }) {
+  if (emails.length === 0) {
+    return (
+      <div className="state small">
+        No email is recorded against this invoice.
+        {inv.status === 'sent' && ' The invoice is marked sent, so it was either sent outside CasaOS and not logged, or never sent at all. Worth confirming before chasing payment.'}
+      </div>
+    )
+  }
+  return (
+    <div className="timeline">
+      {emails.map(e => (
+        <div className="event" key={e.id}>
+          <strong>{e.status === 'sent' ? `Email sent · step ${e.step}` : `Email ${e.status} · step ${e.step}`}</strong>
+          <p>
+            {stamp(e.sent_at)}<br />
+            To: {e.to_emails.join(', ')}
+            {e.cc_emails?.length ? <><br />Cc: {e.cc_emails.join(', ')}</> : null}
+            <br />{e.subject}
+            {e.error_message && <><br /><span className="err">{e.error_message}</span></>}
+          </p>
+        </div>
+      ))}
+    </div>
   )
 }
 
@@ -754,6 +919,19 @@ tbody tr:focus-visible { box-shadow:inset 3px 0 0 ${C.pink}; }
 .event p { font-size:12px; color:${C.muted}; line-height:1.55; margin:4px 0; }
 .err { color:${C.red}; }
 code { background:#F2F2F1; padding:2px 5px; border-radius:4px; font-size:12px; }
+.rulehead { font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:#717171; margin:18px 0 8px; }
+.thread { display:flex; flex-direction:column; gap:12px; }
+.msg { border:1px solid #EBEBEB; border-radius:9px; padding:12px 14px; background:#fff; }
+.msg.inbound { border-color:#CBE7DB; background:#FAFFFD; }
+.msg.outbound { background:#FAFAF9; }
+.msg header { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.msg header strong { font-size:13px; }
+.msg header .muted { margin-top:0; }
+.recips { word-break:break-word; }
+.msgbody { font-size:13px; line-height:1.6; white-space:pre-wrap; margin:9px 0 0; }
+.quoted { margin-top:9px; }
+.quoted summary { font-size:11px; color:#717171; cursor:pointer; }
+.quoted .pre { margin-top:7px; max-height:260px; overflow:auto; }
 .toast { position:fixed; bottom:22px; left:50%; transform:translateX(-50%); background:${C.ink}; color:#fff; padding:11px 17px; border-radius:9px; z-index:60; font-size:12px; }
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible { outline:3px solid ${C.pink}55; outline-offset:2px; }
 @media (max-width:1040px) { .layout { grid-template-columns:1fr; } .metrics { grid-template-columns:repeat(2,1fr); } }

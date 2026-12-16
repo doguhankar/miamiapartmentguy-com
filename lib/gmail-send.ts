@@ -26,12 +26,14 @@ function serviceAccount(): ServiceAccount {
 const b64url = (input: Buffer | string) =>
   Buffer.from(input).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 
-async function accessTokenFor(userEmail: string): Promise<string> {
+// `scope` defaults to the send scope, so every existing caller behaves exactly as before.
+// lib/gmail-read.ts passes the read-only scope to fetch invoice threads.
+export async function accessTokenFor(userEmail: string, scope: string = SCOPE): Promise<string> {
   const sa = serviceAccount()
   const tokenUri = sa.token_uri || 'https://oauth2.googleapis.com/token'
   const now = Math.floor(Date.now() / 1000)
   const header = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))
-  const claims = b64url(JSON.stringify({ iss: sa.client_email, sub: userEmail, scope: SCOPE, aud: tokenUri, iat: now, exp: now + 3600 }))
+  const claims = b64url(JSON.stringify({ iss: sa.client_email, sub: userEmail, scope, aud: tokenUri, iat: now, exp: now + 3600 }))
   const signer = createSign('RSA-SHA256')
   signer.update(`${header}.${claims}`)
   const jwt = `${header}.${claims}.${b64url(signer.sign(sa.private_key))}`

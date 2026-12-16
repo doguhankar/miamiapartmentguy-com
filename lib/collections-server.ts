@@ -6,9 +6,24 @@ import { createAdminClient } from '@/lib/supabase/admin'
 // and row-level security in the database decides which rows they may touch. The UI never
 // decides authorization on its own.
 
-export const OWNER_EMAIL = 'doguhankar1@gmail.com'
+// Owner is a property of the person, stored on agent_allowlist.is_owner — not a hardcoded
+// address. OWNER_FALLBACK only applies before the is_owner column exists, so the code works
+// either side of the migration and nobody loses access mid-deploy.
+export const OWNER_FALLBACK = ['doguhankar1@gmail.com', 'don@miamiapartmentguy.com']
 
 export type Actor = { email: string; isOwner: boolean }
+
+async function resolveIsOwner(admin: ReturnType<typeof createAdminClient>, email: string): Promise<boolean> {
+  const { data, error } = await admin
+    .from('agent_allowlist')
+    .select('is_owner')
+    .ilike('email', email)
+    .maybeSingle()
+  // Column missing (migration not applied yet) → fall back to the known owner addresses.
+  if (error) return OWNER_FALLBACK.includes(email)
+  if (data?.is_owner == null) return OWNER_FALLBACK.includes(email)
+  return data.is_owner === true
+}
 
 export async function authorize(
   request: NextRequest,
@@ -29,7 +44,7 @@ export async function authorize(
     .limit(1)
   if (!allowed?.length) return { error: 'Forbidden', status: 403 }
 
-  return { actor: { email, isOwner: email === OWNER_EMAIL }, admin }
+  return { actor: { email, isOwner: await resolveIsOwner(admin, email) }, admin }
 }
 
 // An agent may act on an invoice they own; the owner may act on any. Checked on the server
